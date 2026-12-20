@@ -260,52 +260,27 @@ pub fn is_valid_ontology_term(value: &str) -> bool {
     parts.len() == 3 && parts[0] == "RGN" && identifier(parts[1]) && identifier(parts[2])
 }
 
+#[derive(Deserialize)]
+struct Registry {
+    terms: BTreeSet<String>,
+    legacy_region_types: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+static REGISTRY: std::sync::LazyLock<Registry> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../seqspec/schema/region_terms.json"))
+        .expect("invalid bundled region term registry")
+});
+
 pub fn known_region_type_terms() -> &'static BTreeSet<String> {
-    static TERMS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
-    TERMS.get_or_init(|| {
-        #[derive(Deserialize)]
-        struct Registry {
-            terms: BTreeSet<String>,
-        }
-        serde_json::from_str::<Registry>(include_str!("../../seqspec/schema/region_terms.json"))
-            .expect("invalid bundled region term registry")
-            .terms
-    })
+    &REGISTRY.terms
 }
 
 pub fn normalize_region_type_value(value: &str) -> Vec<String> {
-    fn terms(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
-    }
-
-    match value {
-        "atac" => terms(&["RGN:measure:chromatin_accessibility"]),
-        "barcode" => terms(&["RGN:partition:cell"]),
-        "bead_tso" | "bead_TSO" => terms(&["RGN:technical:template_switch"]),
-        "cdna" | "cDNA" => terms(&["RGN:measure:transcript"]),
-        "crispr" => terms(&["RGN:measure:guide", "RGN:classify:perturbation"]),
-        "custom_primer" => terms(&["RGN:technical:primer"]),
-        "dna" | "gdna" | "gDNA" | "hic" | "methyl" => terms(&["RGN:measure:genome"]),
-        "illumina_p5" | "illumina_p7" | "ME" | "ME1" | "ME2" | "s5" | "s7" => {
-            terms(&["RGN:technical:adapter"])
-        }
-        "index5" => terms(&["RGN:partition:sample", "RGN:technical:index5"]),
-        "index7" => terms(&["RGN:partition:sample", "RGN:technical:index7"]),
-        "linker" => terms(&["RGN:technical:linker"]),
-        "named" | "difference" => terms(&[UNKNOWN_REGION_TYPE]),
-        "nextera_read1" | "nextera_read2" | "truseq_read1" | "truseq_read2" => {
-            terms(&["RGN:technical:primer"])
-        }
-        "poly_A" | "polyA" | "poly_C" | "poly_G" | "poly_T" | "polyT" => {
-            terms(&["RGN:technical:capture_sequence"])
-        }
-        "protein" => terms(&["RGN:measure:protein_feature", "RGN:classify:feature"]),
-        "rna" => terms(&[UNKNOWN_REGION_TYPE]),
-        "sgrna_target" => terms(&["RGN:measure:guide", "RGN:classify:perturbation"]),
-        "tag" => terms(&["RGN:measure:reporter"]),
-        "umi" => terms(&["RGN:partition:molecule"]),
-        _ => vec![value.to_string()],
-    }
+    REGISTRY
+        .legacy_region_types
+        .get(value)
+        .cloned()
+        .unwrap_or_else(|| vec![value.to_owned()])
 }
 
 #[cfg(test)]
@@ -335,6 +310,10 @@ mod tests {
             .map(|id| id.as_str().unwrap().to_string())
             .collect();
         assert_eq!(&ids, known_region_type_terms());
+        assert_eq!(
+            registry["legacy_region_types"],
+            serde_yaml::to_value(&REGISTRY.legacy_region_types).unwrap()
+        );
         assert!(ids.iter().all(|term| is_valid_ontology_term(term)));
         for bad in [
             "RGN:",
@@ -346,6 +325,20 @@ mod tests {
             assert!(!is_valid_ontology_term(bad), "{bad}");
         }
         assert!(is_valid_ontology_term("RGN:future_role:future_target"));
+    }
+
+    #[test]
+    fn location_and_complex_do_not_imply_other_partitions() {
+        for id in ["RGN:partition:location", "RGN:partition:complex"] {
+            let value = RegionTypeValue::from(id);
+            assert!(known_region_type_terms().contains(id));
+            assert_eq!(value.upgraded_terms(), [id]);
+            assert!(value.matches(id));
+            assert!(!value.is_cell_or_nucleus_barcode());
+            assert!(!value.is_molecule_barcode());
+            assert!(!value.matches("RGN:partition:sample"));
+            assert!(!value.matches("RGN:partition:feature"));
+        }
     }
 
     #[test]

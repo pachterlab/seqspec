@@ -23,7 +23,7 @@ The registry adds a controlled semantic layer. It lets tools distinguish a cell 
 
 `region_type` should describe what the interval does in the assay.
 
-- partition reads by cell, molecule, nucleus, sample, or library.
+- partition reads by cell, nucleus, location, complex, molecule, sample, or library.
 - measure transcript, genome, guide, protein feature, or reporter signal.
 - classify sample, feature, condition, or perturbation identity.
 - provide a technical sequence needed for construction or sequencing.
@@ -122,6 +122,8 @@ the term does not assert global uniqueness or high observed diversity.
 ```text
 RGN:partition:cell
 RGN:partition:nucleus
+RGN:partition:location
+RGN:partition:complex
 RGN:partition:molecule
 RGN:partition:sample
 RGN:partition:library
@@ -129,7 +131,14 @@ RGN:partition:feature
 RGN:partition:perturbation
 ```
 
-Examples: cell barcodes partition reads by cell, UMIs partition reads by original molecule, and i7/i5 indexes partition reads by sample or library.
+A Slide-seq bead barcode identifies a capture position. Annotate each segment
+of the barcode with `RGN:partition:location`. The map from barcodes to physical
+coordinates is separate. A position need not correspond to a single cell.
+
+In scSPRITE, several molecules can belong to the same cross-linked complex.
+Use `RGN:partition:complex` for the barcode segments shared by those molecules,
+`RGN:partition:nucleus` for the nucleus barcode and `RGN:partition:molecule`
+for a UMI. Neither location nor complex fills a cell barcode or UMI slot.
 
 ### Measure
 
@@ -186,7 +195,7 @@ RGN:technical:capture_sequence
 RGN:technical:scaffold
 ```
 
-A technical region can also have another role. An i7 index is both `RGN:partition:sample` and `RGN:technical:index`.
+A technical region can also have another role. An i7 index that identifies a sample has both `RGN:partition:sample` and `RGN:technical:index7`.
 
 ## Mapping Current Labels
 
@@ -198,6 +207,8 @@ specs separately: upgrade replaces `region_type` and does not add a provenance f
 |---|---|
 | `RGN:partition:cell` | `barcode`, `cell_bc`, `cell_barcode`, `Cell Barcode`, `R2 Cell Barcode`, `10xbarcode`, `barcode-1`, `barcode-2`, `barcode-3`, `atac Cell Barcode 1`, `rna Cell Barcode 1` |
 | `RGN:partition:nucleus` | same labels as cell barcodes, inferred from single-nucleus assay context |
+| `RGN:partition:location` | `location_barcode`, `spatial_barcode` |
+| `RGN:partition:complex` | `complex_barcode` |
 | `RGN:partition:molecule` | `umi`, `UMI`, `GEX UMI`, `Protein UMI`, `crispr-umi`, `rna-umi`, `umi_rna`, `8-bp UMI` |
 | `RGN:partition:sample` | `index5`, `index7`, `i5 index`, `i7 index`, `sample_index`, `HTO_bc`, `CMO Barcode`, `MULTI-seq barcode` |
 | `RGN:partition:feature` | feature barcode regions, antibody barcode regions, some `HTO_bc` or `CMO Barcode` contexts |
@@ -246,30 +257,51 @@ region_type:
 sequence_type: onlist
 ```
 
-Unmapped legacy labels upgrade to `RGN:unknown:unclassified`. The compatibility
-table still maps some ambiguous labels to specific roles: `barcode` to cell,
-`tag` to reporter, and indices to sample partitions. These historical defaults
-are not verified assay annotations. Review them explicitly; names and aliases
-do not trigger additional automatic mappings.
+Only exact, case-sensitive entries in `legacy_region_types` in the
+[registry](region_ontology_registry.yaml) are converted. For example,
+`cell_bc` and `cell_barcode` identify cells, and `tso` and `template_switch`
+identify template-switch sequence. `i5` and `i7` identify technical index
+positions without asserting what they index. The older labels `index5` and
+`index7` still imply a sample partition for compatibility, and `barcode`
+still maps to cell. Review those defaults against the assay.
+
+Unmapped labels such as `bc1`, `bead_bc`, and `insert` upgrade to
+`RGN:unknown:unclassified`. Region names, IDs, and search aliases do not
+trigger conversions. Explicit `RGN:` identifiers are preserved, even if
+unregistered.
 
 ```yaml
 region_type:
   - RGN:unknown:unclassified
 ```
 
-This keeps seqspec backward compatible because old scalar labels still load, validate, and map to ontology terms at runtime.
+Scalar labels still load without an upgrade. For example, `index -t tab` keeps
+the original `cell_bc` label in Seq-Well S3, but kb and Simpleaf now select
+the 12 barcode bases at R1 cycles 38-49. The UMI remains at cycles 50-57.
+The columns of `convert -ofmt token` are fixed independently of the registry.
 
-Each registry term should define what it means, what it does not mean, typical `sequence_type` values, aliases, and concrete examples. These fields keep the ontology precise while allowing new terms to be added in versioned registry updates.
+After editing the registry, run `python scripts/update_region_terms.py` and
+rebuild the Rust CLI and Python extension. Both use the same bundled term IDs
+and legacy mappings in `seqspec/schema/region_terms.json`.
 
 ## Tool Use
 
-`seqspec check` validates the nominal spec, not observed reads. It rejects
-malformed ontology IDs and combining `RGN:unknown:unclassified` with another
-term. It warns about unrecognized well-formed terms, which may be new terms or
-typos, and explicit unclassified roles. Warnings do not cause a failing exit
-status. Registry version 0.1.1-draft is bundled with the tool. No new spec fields
-are required. Typical sequence types are guidance, not mandatory constraints;
-`random` does not assert uniform sampling or high entropy.
+`seqspec check` validates the spec, not observed reads. Use `--strict-ontology`
+to require that explicit `RGN:` IDs occur in the bundled registry
+(`0.1.2-draft`). This applies to both parent regions and their children.
+
+| Annotation | Default | `--strict-ontology` |
+|---|---|---|
+| Registered term, e.g. `RGN:partition:location` | Accepted | Accepted |
+| Well-formed but unregistered, e.g. `RGN:technical:umi` | Warning | Error |
+| `RGN:unknown:unclassified` alone | Warning | Warning |
+| Malformed ID, or unclassified combined with another term | Error | Error |
+| Legacy scalar label without an `RGN:` prefix | Accepted | Accepted |
+
+Warnings do not cause a failing exit status. Strict mode does not infer a
+role, require an upgrade, or check that the chosen term is correct for the assay.
+Typical sequence types are guidance, not mandatory constraints; `random`
+does not assert uniform sampling or high entropy.
 
 seqcheck compares observed reads with declared sequence constraints. Neither a
 term nor a typical sequence type by itself defines an empirical QC threshold.

@@ -10,11 +10,16 @@ import pytest
 import yaml
 
 from seqspec.region_type import (
+    LEGACY_REGION_TYPE_MAP,
     REGISTERED_REGION_TYPE_TERMS,
+    UNKNOWN_REGION_TYPE,
     is_cell_barcode,
     is_cell_or_nucleus_barcode,
     region_type_matches,
 )
+from seqspec.seqspec_check import check_region_types, seqspec_check
+from seqspec.seqspec_upgrade import seqspec_upgrade
+from seqspec.utils import load_spec
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -76,11 +81,99 @@ def test_bundled_registry_and_exact_identity():
     registry = yaml.safe_load((ROOT / "docs/region_ontology_registry.yaml").read_text())
     bundled = json.loads((ROOT / "seqspec/schema/region_terms.json").read_text())
     assert bundled["version"] == registry["ontology_version"]
-    assert set(REGISTERED_REGION_TYPE_TERMS) == set(registry["terms"])
+    assert REGISTERED_REGION_TYPE_TERMS == sorted(registry["terms"])
+    assert set(REGISTERED_REGION_TYPE_TERMS) == {
+        f"RGN:{role}:{target}"
+        for role, targets in registry["targets"].items()
+        for target in targets
+    }
     assert not is_cell_barcode(["RGN:partition:nucleus"])
     assert is_cell_or_nucleus_barcode(["RGN:partition:nucleus"])
     assert not region_type_matches("index7", "index5")
     assert not region_type_matches(["RGN:classify:perturbation"], "sgrna_target")
+
+
+def test_spatial_and_complex_barcodes_are_separate_partitions(cli, tmp_path):
+    location = "RGN:partition:location"
+    complex_id = "RGN:partition:complex"
+    spec = spec_file(tmp_path, [[location], [complex_id]])
+    result = cli("check", "--strict-ontology", "--skip", "external", spec)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not result.stdout
+    for term, region_id in [(location, "barcode_a"), (complex_id, "barcode_b")]:
+        found = cli("find", "-m", "rna", "-s", "region-type", "-i", term, spec)
+        assert found.returncode == 0, found.stderr
+        assert [r["region_id"] for r in yaml.safe_load(found.stdout)] == [region_id]
+    result = cli("index", "-m", "rna", "-t", "kb", spec)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "-1,-1,-1:-1,-1,-1:"
+
+
+def test_strict_ontology_only_promotes_unregistered_ids(cli, tmp_path):
+    spec = spec_file(
+        tmp_path, [["RGN:partition:cell", "RGN:technical:umi"], [UNKNOWN_REGION_TYPE]]
+    )
+    default = cli("check", "--skip", "external", spec)
+    strict = cli("check", "--skip", "external", "--strict-ontology", spec)
+    assert default.returncode == 0 and default.stdout.count("[warning") == 2
+    assert strict.returncode == 1, strict.stdout + strict.stderr
+    assert strict.stdout == default.stdout.replace("[warning", "[error", 1)
+    assert "RGN:technical:umi" in strict.stdout
+    assert "library_spec/rna/barcode_a" in strict.stdout
+    assert "Unclassified role" in strict.stdout
+
+    conflict = cli("check", "--skip", "structural", "--strict-ontology", spec)
+    assert conflict.returncode != 0
+    assert "cannot be combined" in conflict.stderr
+
+
+def test_strict_ontology_api_does_not_rewrite_annotations(tmp_path):
+    spec = load_spec(spec_file(tmp_path, ["custom_label"]))
+    spec.library_spec[0].region_type = "RGN:future:target"
+    before = spec.model_dump()
+    default = seqspec_check(spec, "external")
+    strict = seqspec_check(spec, "external", strict_ontology=True)
+    assert [d["severity"] for d in default] == ["warning"]
+    assert strict == [dict(default[0], severity="error")]
+    assert check_region_types(spec, [], 5, strict_ontology=True) == (strict, 6)
+    assert spec.model_dump() == before
+    with pytest.raises(ValueError, match="cannot be combined"):
+        seqspec_check(spec, "structural", strict_ontology=True)
+
+
+def test_legacy_ontology_across_all_examples():
+    examples = json.loads(
+        (ROOT / "tests/fixtures/legacy_read_indexes.json").read_text()
+    )
+    assert len(examples) == 63
+    leaves = unresolved = 0
+    for example in examples:
+        path = ROOT / example["path"]
+        spec = load_spec(path, strict=False)
+        expected = [
+            (
+                r.region_id,
+                LEGACY_REGION_TYPE_MAP.get(r.region_type, [UNKNOWN_REGION_TYPE]),
+            )
+            for root in spec.library_spec
+            for r in root.get_leaves()
+        ]
+        upgraded = seqspec_upgrade(spec.model_copy(deep=True), spec.seqspec_version)
+        # Existing schema or primer errors are independent of the registry check.
+        for version in (spec, upgraded):
+            default = seqspec_check(version, "external")
+            assert (
+                seqspec_check(version, "external", strict_ontology=True) == default
+            ), path
+        actual = [
+            (r.region_id, r.region_type)
+            for root in upgraded.library_spec
+            for r in root.get_leaves()
+        ]
+        assert actual == expected, path
+        leaves += len(actual)
+        unresolved += sum(terms == [UNKNOWN_REGION_TYPE] for _, terms in actual)
+    assert (leaves, unresolved) == (686, 41)
 
 
 @pytest.mark.parametrize(

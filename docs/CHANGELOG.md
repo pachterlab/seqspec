@@ -11,6 +11,8 @@ authors:
 
 ### Added
 
+- Region ontology `0.1.2-draft` adds `RGN:partition:location` and `RGN:partition:complex`. New exact legacy mappings make labels such as `cell_bc` selectable without rewriting the input file.
+- `seqspec check --strict-ontology` and Python's `seqspec_check(..., strict_ontology=True)` report unregistered ontology IDs as errors. The default remains a warning.
 - `seqspec auth` in Python and Rust with `init`, `path`, `list`, and `resolve` subcommands.
 - `seqspec index -t fgbio` in Python and Rust to export per-read fgbio-style read structure strings from `seqspec`.
 - `seqspec print -f seqspec-html`, a self-contained HTML view that shows the library molecule, reads, and nested region metadata.

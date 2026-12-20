@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use crate::models::assay::Assay;
 use crate::models::coordinate::Coordinate;
 use crate::models::region::{Region, RegionCoordinate, RegionCoordinateDifference};
-use crate::models::region_type::RegionTypeValue;
+use crate::models::region_type::{is_ontology_term, RegionTypeValue};
 use crate::seqspec_file::list_files_by_file_id;
 use crate::seqspec_find::find_by_region_id;
 use clap::Args;
@@ -589,6 +589,23 @@ fn format_seqkit_subseq(
         .unwrap_or_default())
 }
 
+// Tab reports kept scalar labels verbatim except for these historical aliases.
+// Recognizing more roles for extraction must not change old report labels.
+fn tab_label(region_type: &RegionTypeValue) -> String {
+    if let RegionTypeValue::Single(label) = region_type {
+        let value = label.as_str();
+        if !is_ontology_term(value)
+            && !matches!(
+                value,
+                "atac" | "cDNA" | "crispr" | "dna" | "gDNA" | "hic" | "methyl"
+            )
+        {
+            return value.to_owned();
+        }
+    }
+    region_type.tool_label()
+}
+
 fn format_tab(indices: &[Coordinate]) -> String {
     let mut x = String::new();
     for coord in indices {
@@ -597,7 +614,7 @@ fn format_tab(indices: &[Coordinate]) -> String {
                 "{}\t{}\t{}\t{}\t{}\n",
                 coord.query_id,
                 cut.region.name,
-                cut.region.region_type.tool_label(),
+                tab_label(&cut.region.region_type),
                 cut.start,
                 cut.stop
             ));
@@ -954,6 +971,22 @@ mod tests {
         assert_eq!(indices[0].query_type, "Region");
         // RNA library has 5 leaf regions
         assert_eq!(indices[0].rcv.len(), 5);
+    }
+
+    #[test]
+    fn seq_well_legacy_barcode_is_selectable_without_relabeling_tab() {
+        let spec = crate::utils::load_spec_path(std::path::Path::new(
+            "docs/examples/assays/seq_well_s3.spec.yaml",
+        ))
+        .unwrap();
+        let reads = get_index_by_reads(&spec, "RNA").unwrap();
+        let r1 = &reads[..1];
+        assert!(format_tab(r1).contains("\tcell_bc\tcell_bc\t37\t49\n"));
+        assert_eq!(format_kallisto_bus(r1, false), "0,37,49:0,49,57:0,155,250");
+        assert_eq!(
+            format_simpleaf(r1).unwrap(),
+            "1{x[37]b[12]u[8]x[98]r[95]x:}"
+        );
     }
 
     #[test]

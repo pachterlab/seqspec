@@ -1,5 +1,5 @@
 ontology_id: seqspec-region-ontology
-ontology_version: 0.1.1-draft
+ontology_version: 0.1.2-draft
 status: draft
 term_pattern: "RGN:<role>:<target>"
 
@@ -44,30 +44,51 @@ roles:
     scope: uncertain
 
 targets:
-  partition: [cell, nucleus, molecule, sample, library, feature, perturbation]
+  partition: [cell, nucleus, location, complex, molecule, sample, library, feature, perturbation]
   measure: [transcript, genome, chromatin_accessibility, guide, protein_feature, reporter]
   classify: [sample, feature, perturbation, condition]
   technical: [adapter, primer, index, index5, index7, linker, spacer, template_switch, capture_sequence, scaffold, unknown_named]
   unknown: [unclassified]
 
 legacy_region_types:
+  adapter: [RGN:technical:adapter]
   atac: [RGN:measure:chromatin_accessibility]
   barcode: [RGN:partition:cell]
   bead_tso: [RGN:technical:template_switch]
   bead_TSO: [RGN:technical:template_switch]
+  capture_sequence: [RGN:technical:capture_sequence]
   cdna: [RGN:measure:transcript]
   cDNA: [RGN:measure:transcript]
+  cell_barcode: [RGN:partition:cell]
+  cell_bc: [RGN:partition:cell]
+  cell_index: [RGN:partition:cell]
+  complex_barcode: [RGN:partition:complex]
   crispr: [RGN:measure:guide, RGN:classify:perturbation]
   custom_primer: [RGN:technical:primer]
   dna: [RGN:measure:genome]
   gdna: [RGN:measure:genome]
   gDNA: [RGN:measure:genome]
+  gM_primer: [RGN:technical:primer]
+  hairpin_adapter: [RGN:technical:adapter]
   hic: [RGN:measure:genome]
+  i5: [RGN:technical:index5]
+  i5_index: [RGN:technical:index5]
+  i7: [RGN:technical:index7]
+  i7_index: [RGN:technical:index7]
   illumina_p5: [RGN:technical:adapter]
   illumina_p7: [RGN:technical:adapter]
+  index: [RGN:technical:index]
+  # Only these historical defaults imply a sample from the index position.
   index5: [RGN:partition:sample, RGN:technical:index5]
   index7: [RGN:partition:sample, RGN:technical:index7]
+  link_1: [RGN:technical:linker]
+  link_2: [RGN:technical:linker]
+  link_3: [RGN:technical:linker]
   linker: [RGN:technical:linker]
+  linker1: [RGN:technical:linker]
+  linker2: [RGN:technical:linker]
+  linker3: [RGN:technical:linker]
+  location_barcode: [RGN:partition:location]
   ME: [RGN:technical:adapter]
   ME1: [RGN:technical:adapter]
   ME2: [RGN:technical:adapter]
@@ -75,21 +96,52 @@ legacy_region_types:
   named: [RGN:unknown:unclassified]
   nextera_read1: [RGN:technical:primer]
   nextera_read2: [RGN:technical:primer]
+  p2_adapter: [RGN:technical:adapter]
   poly_A: [RGN:technical:capture_sequence]
   polyA: [RGN:technical:capture_sequence]
   poly_C: [RGN:technical:capture_sequence]
   poly_G: [RGN:technical:capture_sequence]
   poly_T: [RGN:technical:capture_sequence]
   polyT: [RGN:technical:capture_sequence]
+  primer: [RGN:technical:primer]
+  primer_read1: [RGN:technical:primer]
+  primer_read2: [RGN:technical:primer]
   protein: [RGN:measure:protein_feature, RGN:classify:feature]
+  r1_primer: [RGN:technical:primer]
+  r2_primer: [RGN:technical:primer]
+  read1_primer: [RGN:technical:primer]
+  read2_primer: [RGN:technical:primer]
+  read_1_primer: [RGN:technical:primer]
+  read_2_primer: [RGN:technical:primer]
   rna: [RGN:unknown:unclassified]
   s5: [RGN:technical:adapter]
   s7: [RGN:technical:adapter]
+  sample_barcode: [RGN:partition:sample]
+  sample_bc: [RGN:partition:sample]
+  sample_index: [RGN:partition:sample, RGN:technical:index]
   sgrna_target: [RGN:measure:guide, RGN:classify:perturbation]
+  SOLiD_P1_adaptor: [RGN:technical:adapter]
+  SOLiD_bc_adapter: [RGN:technical:adapter]
+  spacer: [RGN:technical:spacer]
+  spacer1: [RGN:technical:spacer]
+  spacer2: [RGN:technical:spacer]
+  spacer3: [RGN:technical:spacer]
+  spacer4: [RGN:technical:spacer]
+  spatial_barcode: [RGN:partition:location]
   tag: [RGN:measure:reporter]
+  template_switch: [RGN:technical:template_switch]
+  truseq_r1: [RGN:technical:primer]
+  truseq_r2: [RGN:technical:primer]
   truseq_read1: [RGN:technical:primer]
   truseq_read2: [RGN:technical:primer]
+  truseq_read_1: [RGN:technical:primer]
+  truseq_read_2: [RGN:technical:primer]
+  truseq_read_1_adapter: [RGN:technical:adapter]
+  truseq_read_2_adapter: [RGN:technical:adapter]
+  tso: [RGN:technical:template_switch]
+  TSO: [RGN:technical:template_switch]
   umi: [RGN:partition:molecule]
+  UMI: [RGN:partition:molecule]
   difference: [RGN:unknown:unclassified]
 
 terms:
@@ -127,6 +179,35 @@ terms:
       - nuclear genomic DNA measurement
       - cell type classification
     notes: Often inferred from assay context rather than explicit region labels.
+
+  RGN:partition:location:
+    label: Spatial location barcode
+    role: partition
+    target: location
+    status: active
+    definition: Contributes to the identifier of a spatial capture position.
+    typical_sequence_types: [onlist, random]
+    aliases: [location_barcode, spatial_barcode, spot barcode]
+    examples:
+      - A segment of a Slide-seq bead barcode
+      - One of the two barcodes identifying a DBiT-seq grid position
+    does_not_mean:
+      - a cell or sample identifier
+      - physical coordinates or the map from barcodes to coordinates
+
+  RGN:partition:complex:
+    label: Molecular complex barcode
+    role: partition
+    target: complex
+    status: active
+    definition: Contributes to the identifier shared by fragments from the same molecular complex.
+    typical_sequence_types: [onlist, random]
+    aliases: [complex_barcode, complex barcode]
+    examples:
+      - A barcode tier identifying a cross-linked complex in scSPRITE
+    does_not_mean:
+      - the UMI of an individual molecule
+      - the cell or nucleus containing the complex
 
   RGN:partition:molecule:
     label: Molecular partition barcode

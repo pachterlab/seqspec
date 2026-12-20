@@ -20,6 +20,7 @@ Validate seqspec file against the specification schema.
 
 Examples:
 seqspec check spec.yaml
+seqspec check --strict-ontology --skip external spec.yaml
 ---
 """,
         help="Validate seqspec file against specification",
@@ -41,6 +42,11 @@ seqspec check spec.yaml
         type=str,
         default=None,
         choices=["external", "igvf", "igvf_onlist_skip", "structural"],
+    )
+    subparser.add_argument(
+        "--strict-ontology",
+        action="store_true",
+        help="Treat unregistered RGN identifiers as errors instead of warnings",
     )
     subparser.add_argument(
         "--auth-profile",
@@ -104,20 +110,27 @@ def seqspec_check(
     spec: Assay,
     filter_type: Optional[str] = None,
     auth_profile: Optional[str] = None,
+    *,
+    strict_ontology: bool = False,
 ) -> List[Dict]:
     """Core functionality to check a seqspec and return filtered diagnostics.
 
     Args:
         spec: The Assay object to check
         filter_type: Optional check mode or diagnostic filter
+        auth_profile: Optional profile for remote resource checks
+        strict_ontology: Report unregistered RGN identifiers as errors
 
     Returns:
         List of diagnostic dictionaries
     """
+    if strict_ontology and filter_type == "structural":
+        raise ValueError("--strict-ontology cannot be combined with --skip structural")
     errors = check(
         spec,
         auth_profile=auth_profile,
         include_external=filter_type != "external",
+        strict_ontology=strict_ontology,
     )
 
     if filter_type and filter_type != "external":
@@ -130,7 +143,9 @@ def run_check(parser: ArgumentParser, args: Namespace):
     validate_check_args(parser, args)
 
     spec = load_spec(args.yaml, strict=False, auth_profile=args.auth_profile)
-    errors = seqspec_check(spec, args.skip, args.auth_profile)
+    errors = seqspec_check(
+        spec, args.skip, args.auth_profile, strict_ontology=args.strict_ontology
+    )
 
     if args.output:
         with open(args.output, "w") as f:
@@ -242,6 +257,8 @@ def check(
     spec: Assay,
     auth_profile: Optional[str] = None,
     include_external: bool = True,
+    *,
+    strict_ontology: bool = False,
 ):
     """Run the Rust checks, preserving Python's resource lookup and diagnostics."""
 
@@ -252,7 +269,10 @@ def check(
     spec_base = Path(spec_path).parent if spec_path else None
     schema, diagnostics = json.loads(
         _native.require("check", "check_json").check_json(
-            spec.model_dump_json(), spec_base, exists if include_external else None
+            spec.model_dump_json(),
+            spec_base,
+            exists if include_external else None,
+            strict_ontology=strict_ontology,
         )
     )
     for diagnostic in diagnostics:
@@ -264,9 +284,13 @@ def check(
     return [_schema_diagnostic(*issue) for issue in schema] + diagnostics
 
 
-def check_region_types(spec: Assay, errors, idx):
+def check_region_types(spec: Assay, errors, idx, *, strict_ontology: bool = False):
     """Check explicit ontology annotations without guessing legacy assay roles."""
     core = _native.require("check", "check_region_types_json")
-    diagnostics = json.loads(core.check_region_types_json(spec.model_dump_json()))
+    diagnostics = json.loads(
+        core.check_region_types_json(
+            spec.model_dump_json(), strict_ontology=strict_ontology
+        )
+    )
     errors.extend(diagnostics)
     return errors, idx + len(diagnostics)

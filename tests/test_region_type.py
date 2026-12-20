@@ -23,11 +23,9 @@ def test_registry_legacy_map_matches_runtime_map():
     registry = yaml.safe_load(REGISTRY.read_text())
 
     assert registry["legacy_region_types"] == LEGACY_REGION_TYPE_MAP
-    assert {
-        term
-        for terms in LEGACY_REGION_TYPE_MAP.values()
-        for term in terms
-    } <= set(registry["terms"])
+    assert {term for terms in LEGACY_REGION_TYPE_MAP.values() for term in terms} <= set(
+        registry["terms"]
+    )
 
 
 def test_region_type_matches_legacy_and_ontology_values():
@@ -37,6 +35,25 @@ def test_region_type_matches_legacy_and_ontology_values():
     assert not region_type_matches(
         ["RGN:partition:sample", "RGN:technical:index7"], "barcode"
     )
+
+
+def test_legacy_conversions_require_explicit_roles():
+    for label in ("cell_bc", "cell_barcode", "cell_index"):
+        assert upgrade_region_type(label) == ["RGN:partition:cell"]
+    for label in ("tso", "template_switch", "TSO"):
+        assert upgrade_region_type(label) == ["RGN:technical:template_switch"]
+    for label in ("bc1", "bead_bc", "plate_bc", "probe", "insert", "triple_G"):
+        assert upgrade_region_type(label) == [UNKNOWN_REGION_TYPE]
+    assert upgrade_region_type("RGN:technical:umi") == ["RGN:technical:umi"]
+    for pos in ("5", "7"):
+        for label in (f"i{pos}", f"i{pos}_index"):
+            assert upgrade_region_type(label) == [f"RGN:technical:index{pos}"]
+            assert region_type_matches(label, f"index{pos}")
+            assert not region_type_matches(label, "RGN:partition:sample")
+        assert upgrade_region_type(f"index{pos}") == [
+            "RGN:partition:sample",
+            f"RGN:technical:index{pos}",
+        ]
 
 
 def test_region_type_upgrade_maps_unknown_legacy_to_unknown_term():

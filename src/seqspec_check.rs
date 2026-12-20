@@ -27,6 +27,10 @@ pub struct CheckArgs {
     )]
     skip: Option<String>,
 
+    /// Treat unregistered RGN identifiers as errors instead of warnings.
+    #[clap(long)]
+    strict_ontology: bool,
+
     #[clap(long, env = "SEQSPEC_AUTH_PROFILE", value_name = "PROFILE")]
     auth_profile: Option<String>,
 
@@ -45,11 +49,12 @@ pub fn run_check(args: &CheckArgs) -> Vec<ErrorObj> {
         std::process::exit(1);
     });
     let spec_base = utils::spec_base_from_source(&args.yaml);
-    let errors = seqspec_check_with_remote_access_from_base(
+    let errors = seqspec_check_with_options(
         &spec,
         args.skip.as_deref(),
         spec_base.as_deref(),
         &remote_access,
+        args.strict_ontology,
     )
     .unwrap_or_else(|err| {
         eprintln!("{}", err);
@@ -102,16 +107,8 @@ fn has_error_diagnostics(errors: &[ErrorObj]) -> bool {
 }
 
 pub fn seqspec_check(spec: &Assay, filter_type: Option<&str>, spec_path: &Path) -> Vec<ErrorObj> {
-    if filter_type == Some("external") {
-        return seqspec_check_without_external(spec);
-    }
-    let access = RemoteAccess::anonymous();
-    let spec_base = spec_path.parent();
-    let mut errors = check(spec, spec_base, &access).unwrap();
-    if let Some(ft) = filter_type {
-        errors = filter_errors(errors, ft);
-    }
-    errors
+    seqspec_check_with_remote_access(spec, filter_type, spec_path, &RemoteAccess::anonymous())
+        .unwrap()
 }
 
 pub fn seqspec_check_with_remote_access(
@@ -130,10 +127,37 @@ pub fn seqspec_check_with_remote_access_from_base(
     spec_base: Option<&Path>,
     remote_access: &RemoteAccess,
 ) -> anyhow::Result<Vec<ErrorObj>> {
+    seqspec_check_with_options(spec, filter_type, spec_base, remote_access, false)
+}
+
+/// As above, optionally requiring explicit RGN identifiers to be registered.
+pub fn seqspec_check_with_options(
+    spec: &Assay,
+    filter_type: Option<&str>,
+    spec_base: Option<&Path>,
+    remote_access: &RemoteAccess,
+    strict_ontology: bool,
+) -> anyhow::Result<Vec<ErrorObj>> {
+    anyhow::ensure!(
+        !(strict_ontology && filter_type == Some("structural")),
+        "--strict-ontology cannot be combined with --skip structural"
+    );
+    let mut errors = check_local(spec, strict_ontology);
     if filter_type == Some("external") {
-        return Ok(seqspec_check_without_external(spec));
+        return Ok(errors);
     }
-    let mut errors = check(spec, spec_base, remote_access)?;
+    errors.extend(check_resources(
+        spec,
+        spec_base,
+        |url| {
+            if url.is_empty() {
+                Ok(false)
+            } else {
+                remote_access.url_exists(url)
+            }
+        },
+        |name| name,
+    )?);
     if let Some(ft) = filter_type {
         errors = filter_errors(errors, ft);
     }
@@ -203,6 +227,14 @@ fn filter_errors(errors: Vec<ErrorObj>, filter_type: &str) -> Vec<ErrorObj> {
 
 /// Run structural checks only, without schema validation or external resource checks.
 pub fn seqspec_check_structural(spec: &Assay) -> Vec<ErrorObj> {
+    seqspec_check_structural_with_ontology(spec, false)
+}
+
+/// Run structural checks with an optional registry requirement for explicit RGN IDs.
+pub fn seqspec_check_structural_with_ontology(
+    spec: &Assay,
+    strict_ontology: bool,
+) -> Vec<ErrorObj> {
     let mut errors: Vec<ErrorObj> = Vec::new();
     let mut idx = 0usize;
 
@@ -216,7 +248,7 @@ pub fn seqspec_check_structural(spec: &Assay) -> Vec<ErrorObj> {
     if let Err(message) = spec.validate_read_version() {
         push_error(&mut errors, &mut idx, "check_read_lengths", message, "read");
     }
-    let errors = run!(check_region_types, errors);
+    let (errors, _) = check_region_types(spec, errors, idx, strict_ontology);
     let errors = run!(check_unique_modalities, errors);
     let errors = run!(check_region_ids_modalities, errors);
     let errors = run!(check_unique_read_ids, errors);
@@ -238,30 +270,16 @@ pub fn seqspec_check_structural(spec: &Assay) -> Vec<ErrorObj> {
 
 /// Run schema and structural checks without accessing onlist or read resources.
 pub fn seqspec_check_without_external(spec: &Assay) -> Vec<ErrorObj> {
-    let (mut errors, _) = check_schema(spec, Vec::new(), 0);
-    errors.extend(seqspec_check_structural(spec));
-    errors
+    check_local(spec, false)
 }
 
-fn check(
-    spec: &Assay,
-    spec_base: Option<&Path>,
-    remote_access: &RemoteAccess,
-) -> anyhow::Result<Vec<ErrorObj>> {
-    let mut errors = seqspec_check_without_external(spec);
-    errors.extend(check_resources(
+fn check_local(spec: &Assay, strict_ontology: bool) -> Vec<ErrorObj> {
+    let (mut errors, _) = check_schema(spec, Vec::new(), 0);
+    errors.extend(seqspec_check_structural_with_ontology(
         spec,
-        spec_base,
-        |url| {
-            if url.is_empty() {
-                Ok(false)
-            } else {
-                remote_access.url_exists(url)
-            }
-        },
-        |name| name,
-    )?);
-    Ok(errors)
+        strict_ontology,
+    ));
+    errors
 }
 
 /// Use the caller's transport so each frontend retains its authentication and error handling.
@@ -306,8 +324,15 @@ pub(crate) fn check_region_types(
     spec: &Assay,
     mut errors: Vec<ErrorObj>,
     mut idx: usize,
+    strict_ontology: bool,
 ) -> (Vec<ErrorObj>, usize) {
-    fn visit(region: &Region, parent: &str, errors: &mut Vec<ErrorObj>, idx: &mut usize) {
+    fn visit(
+        region: &Region,
+        parent: &str,
+        errors: &mut Vec<ErrorObj>,
+        idx: &mut usize,
+        unregistered_severity: &str,
+    ) {
         let location = format!("{}/{}", parent, region.region_id);
         let values: std::collections::BTreeSet<_> =
             region.region_type.values().into_iter().collect();
@@ -324,7 +349,10 @@ pub(crate) fn check_region_types(
                     ),
                 )
             } else if !known_region_type_terms().contains(*value) {
-                ("warning", format!("Unrecognized ontology term '{}' in region '{}'; review against the assay and registry version", value, location))
+                (
+                    unregistered_severity,
+                    format!("Unrecognized ontology term '{value}' in region '{location}'; review against the assay and registry version"),
+                )
             } else if *value == UNKNOWN_REGION_TYPE {
                 if values.len() > 1 {
                     (
@@ -356,11 +384,12 @@ pub(crate) fn check_region_types(
             );
         }
         for child in &region.regions {
-            visit(child, &location, errors, idx);
+            visit(child, &location, errors, idx, unregistered_severity);
         }
     }
+    let severity = if strict_ontology { "error" } else { "warning" };
     for region in &spec.library_spec {
-        visit(region, "library_spec", &mut errors, &mut idx);
+        visit(region, "library_spec", &mut errors, &mut idx, severity);
     }
     (errors, idx)
 }
@@ -1186,6 +1215,22 @@ mod tests {
             localize_onlists(region);
         }
         spec
+    }
+
+    #[test]
+    fn strict_ontology_distinguishes_unregistered_from_unclassified() {
+        let mut spec = dogma_spec();
+        let parent = &mut spec.library_spec[0];
+        parent.region_type = RegionTypeValue::from(UNKNOWN_REGION_TYPE);
+        parent.regions[0].region_type = RegionTypeValue::from("RGN:technical:umi");
+        let expected = seqspec_check_structural(&spec);
+        let strict = seqspec_check_structural_with_ontology(&spec, true);
+        assert_eq!(expected[0].severity, "warning");
+        assert_eq!(expected[1].severity, "warning");
+        assert!(expected[1].error_message.contains("RGN:technical:umi"));
+        let mut promoted = expected;
+        promoted[1].severity = "error".to_string();
+        assert_eq!(strict, promoted);
     }
 
     #[test]

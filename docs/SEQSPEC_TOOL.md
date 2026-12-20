@@ -105,7 +105,7 @@ seqspec auth resolve https://api.data.igvf.org/reference-files/IGVFFI5429KKCK/
 Check that the `seqspec` file is correctly formatted and consistent with the [specification](https://github.com/IGVF/seqspec/blob/main/docs/SPECIFICATION.md).
 
 ```bash
-seqspec check [-h] [-o OUT] [--skip {external,igvf,igvf_onlist_skip,structural}] [--auth-profile PROFILE] yaml
+seqspec check [-h] [-o OUT] [--skip {external,igvf,igvf_onlist_skip,structural}] [--strict-ontology] [--auth-profile PROFILE] yaml
 ```
 
 ```python
@@ -113,19 +113,20 @@ from seqspec.seqspec_check import seqspec_check
 from seqspec.utils import load_spec
 
 spec = load_spec("spec.yaml", strict=False)
-seqspec_check(spec, filter_type=None, auth_profile=None)
+seqspec_check(spec, filter_type=None, auth_profile=None, strict_ontology=False)
 ```
 
 - optionally, `-o OUT` can be used to write the output to a file.
 - optionally, `--skip external` runs schema and structural checks without accessing onlist or read resources.
 - optionally, `--skip {igvf,igvf_onlist_skip,structural}` can filter out known diagnostic classes (see source for list).
+- `--strict-ontology` makes unregistered `RGN:` IDs errors instead of warnings. It does not reject legacy labels or turn an explicit unclassified warning into an error. It cannot be combined with `--skip structural`. See the [region ontology](REGION_ONTOLOGY.md#tool-use).
 - optionally, `--auth-profile PROFILE` uses a named auth profile when checking remote files.
 - `yaml` corresponds to the `seqspec` file and may be plain YAML or `.yaml.gz`.
 
 `seqspec check` emits diagnostics with two severities:
 
 - `error`: the spec is invalid and should be fixed.
-- `warning`: the spec is valid, but the declared geometry may still need explicit downstream handling.
+- `warning`: the annotation or read geometry needs review. Warnings alone do not cause a failing exit status.
 
 Warnings do not mean the spec is malformed. They flag cases that are easy to miss, such as two reads in the same modality covering the same declared regions. In those cases, downstream tools may need explicit overlap handling such as `seqspec index --no-overlap`.
 

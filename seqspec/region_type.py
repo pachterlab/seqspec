@@ -104,61 +104,34 @@ TECHNICAL_SKIP_TERMS = (
     "RGN:technical:scaffold",
 )
 
-# Deterministic legacy conversion table. Synonyms in the registry are for
-# human-facing search and curation; this map controls program behavior.
-LEGACY_REGION_TYPE_MAP: dict[str, list[str]] = {
-    "atac": ["RGN:measure:chromatin_accessibility"],
-    "barcode": ["RGN:partition:cell"],
-    "bead_tso": ["RGN:technical:template_switch"],
-    "bead_TSO": ["RGN:technical:template_switch"],
-    "cdna": ["RGN:measure:transcript"],
-    "cDNA": ["RGN:measure:transcript"],
-    "crispr": ["RGN:measure:guide", "RGN:classify:perturbation"],
-    "custom_primer": ["RGN:technical:primer"],
-    "dna": ["RGN:measure:genome"],
-    "gdna": ["RGN:measure:genome"],
-    "gDNA": ["RGN:measure:genome"],
-    "hic": ["RGN:measure:genome"],
-    "illumina_p5": ["RGN:technical:adapter"],
-    "illumina_p7": ["RGN:technical:adapter"],
-    "index5": ["RGN:partition:sample", "RGN:technical:index5"],
-    "index7": ["RGN:partition:sample", "RGN:technical:index7"],
-    "linker": ["RGN:technical:linker"],
-    "ME": ["RGN:technical:adapter"],
-    "ME1": ["RGN:technical:adapter"],
-    "ME2": ["RGN:technical:adapter"],
-    "methyl": ["RGN:measure:genome"],
-    "named": [UNKNOWN_REGION_TYPE],
-    "nextera_read1": ["RGN:technical:primer"],
-    "nextera_read2": ["RGN:technical:primer"],
-    "poly_A": ["RGN:technical:capture_sequence"],
-    "polyA": ["RGN:technical:capture_sequence"],
-    "poly_C": ["RGN:technical:capture_sequence"],
-    "poly_G": ["RGN:technical:capture_sequence"],
-    "poly_T": ["RGN:technical:capture_sequence"],
-    "polyT": ["RGN:technical:capture_sequence"],
-    "protein": ["RGN:measure:protein_feature", "RGN:classify:feature"],
-    "rna": [UNKNOWN_REGION_TYPE],
-    "s5": ["RGN:technical:adapter"],
-    "s7": ["RGN:technical:adapter"],
-    "sgrna_target": ["RGN:measure:guide", "RGN:classify:perturbation"],
-    "tag": ["RGN:measure:reporter"],
-    "truseq_read1": ["RGN:technical:primer"],
-    "truseq_read2": ["RGN:technical:primer"],
-    "umi": ["RGN:partition:molecule"],
-    "difference": [UNKNOWN_REGION_TYPE],
-}
+# Both frontends use the same explicit conversions, not the registry's search aliases.
+_REGISTRY = json.loads((Path(__file__).parent / "schema/region_terms.json").read_text())
+REGISTERED_REGION_TYPE_TERMS: list[str] = _REGISTRY["terms"]
+LEGACY_REGION_TYPE_MAP: dict[str, list[str]] = _REGISTRY["legacy_region_types"]
 
-# Preserve the existing token-conversion ordering; changing it needs a format version.
-KNOWN_REGION_TYPE_TERMS = sorted(
-    {term for terms in LEGACY_REGION_TYPE_MAP.values() for term in terms}
-    | {UNKNOWN_REGION_TYPE}
-)
-
-# Compact registry snapshot shared with the Rust build; checked against the registry.
-REGISTERED_REGION_TYPE_TERMS = json.loads(
-    (Path(__file__).parent / "schema/region_terms.json").read_text()
-)["terms"]
+# These are the original token columns, not a list of all registered terms.
+# Changing their order or number requires a new token format.
+KNOWN_REGION_TYPE_TERMS = [
+    "RGN:classify:feature",
+    "RGN:classify:perturbation",
+    "RGN:measure:chromatin_accessibility",
+    "RGN:measure:genome",
+    "RGN:measure:guide",
+    "RGN:measure:protein_feature",
+    "RGN:measure:reporter",
+    "RGN:measure:transcript",
+    "RGN:partition:cell",
+    "RGN:partition:molecule",
+    "RGN:partition:sample",
+    "RGN:technical:adapter",
+    "RGN:technical:capture_sequence",
+    "RGN:technical:index5",
+    "RGN:technical:index7",
+    "RGN:technical:linker",
+    "RGN:technical:primer",
+    "RGN:technical:template_switch",
+    "RGN:unknown:unclassified",
+]
 
 
 def is_valid_ontology_term(value: str) -> bool:

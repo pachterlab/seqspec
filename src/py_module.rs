@@ -13,7 +13,7 @@ use crate::models::region::{
 };
 use crate::models::region_type::{normalize_region_type_value, RegionType, RegionTypeValue};
 use crate::seqspec_check::{
-    check_region_types, check_resources, schema_errors, seqspec_check_structural,
+    check_region_types, check_resources, schema_errors, seqspec_check_structural_with_ontology,
 };
 use crate::seqspec_file::{self, grouped_files, FileColumns, FileLocation};
 use crate::seqspec_find::{find_locations, FindLocations};
@@ -69,11 +69,12 @@ fn gzip_label(filename: &str) -> &str {
 }
 
 #[pyfunction]
-#[pyo3(signature = (assay, spec_base=None, file_exists=None))]
+#[pyo3(signature = (assay, spec_base=None, file_exists=None, *, strict_ontology=false))]
 fn check_json(
     assay: &str,
     spec_base: Option<PathBuf>,
     file_exists: Option<&Bound<'_, PyAny>>,
+    strict_ontology: bool,
 ) -> PyResult<String> {
     // Validate the Python document before converting nullable protocol and kit
     // metadata to the Rust model. Conversion must not hide schema violations.
@@ -82,7 +83,7 @@ fn check_json(
     let spec = serde_json::from_value::<AssayCompat>(instance)
         .map_err(json_error)?
         .into_assay();
-    let mut diagnostics = seqspec_check_structural(&spec);
+    let mut diagnostics = seqspec_check_structural_with_ontology(&spec, strict_ontology);
     if let Some(exists) = file_exists {
         diagnostics.extend(check_resources(
             &spec,
@@ -103,11 +104,12 @@ fn check_json(
 }
 
 #[pyfunction]
-fn check_region_types_json(assay: &str) -> PyResult<String> {
+#[pyo3(signature = (assay, *, strict_ontology=false))]
+fn check_region_types_json(assay: &str, strict_ontology: bool) -> PyResult<String> {
     let spec = serde_json::from_str::<AssayCompat>(assay)
         .map_err(json_error)?
         .into_assay();
-    let (diagnostics, _) = check_region_types(&spec, Vec::new(), 0);
+    let (diagnostics, _) = check_region_types(&spec, Vec::new(), 0, strict_ontology);
     serde_json::to_string(&diagnostics).map_err(json_error)
 }
 
