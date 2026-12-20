@@ -291,13 +291,7 @@ pub(crate) fn projected_read(libspec: &Region, read: &Read) -> Option<ReadView> 
     let cuts = utils::project_regions_to_coordinates(leaves);
     let primer = &cuts[primer_index];
 
-    let (start, end) = if read.strand == "pos" {
-        let start = primer.stop;
-        (start, start + read.max_len)
-    } else {
-        let end = primer.start;
-        (end - read.max_len, end)
-    };
+    let (start, end) = read.window(primer.start, primer.stop).ok()?;
 
     Some(ReadView {
         read_id: read.read_id.clone(),

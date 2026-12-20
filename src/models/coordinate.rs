@@ -10,6 +10,8 @@ pub struct Coordinate {
     pub rcv: Vec<RegionCoordinate>,
     #[serde(default = "default_strand")]
     pub strand: String,
+    #[serde(default, skip_serializing_if = "crate::read::is_zero")]
+    pub offset: i64,
 }
 
 fn default_strand() -> String {

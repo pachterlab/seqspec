@@ -227,10 +227,46 @@ A `Read` object is annotated with the following attributes:
 - `name`: A freeform string that functions as the name of the read.
 - `modality`: A string that matches the modality of the assay generating the read.
 - `primer_id`: A string that matches the region id of the primer used to generate the read (in the `library_spec`).
+- `offset`: Optional nonnegative integer. Skip this many bases after the primer, in sequencing order, before the first base in the FASTQ. The default is zero.
 - `min_len`: An integer greater than or equal to zero specifying the minimum length of the read.
 - `max_len`: An integer greater than or equal to zero specifying the maximum length of the read.
 - `strand`: One of ["pos", "neg"], denotes the strandedness of the read.
 - `files`: A list of `File` objects that contain sequences that match the structure of the parent `Read`.
+
+### Read offsets
+
+Use `seqspec_version: "0.6.0"` for a nonzero offset. For example, if the first
+two bases after the primer were removed before writing the FASTQ, describe
+the retained four bases as follows:
+
+```yaml
+read_id: R1
+name: Read 1
+modality: rna
+primer_id: read1_primer
+offset: 2
+strand: pos
+min_len: 4
+max_len: 4
+files: []
+```
+
+If the bases after the primer are `ACGTTC`, the FASTQ contains `GTTC`.
+The primer and the two skipped bases remain in the library. If the physical
+primer spans `[p, q)` and the read has length `L` and offset `d`, the retained
+interval on the molecule is `[q+d, q+d+L)` on the positive strand and
+`[p-d-L, p-d)` on the negative strand. The latter is reverse complemented.
+Both lengths describe the retained read, not the number of instrument cycles.
+
+Add consecutive dark cycles and trimmed prefix bases once. Do not also extend
+the primer or use a shifted anchor. Trimming at the end changes length only.
+An offset is constant for the read definition; it cannot describe different
+amounts of trimming in individual records.
+
+An omitted or zero offset preserves the old coordinates. Writers omit zero.
+Legacy upgrades still target 0.5.0, and upgrading a 0.6.0 spec preserves it.
+Older programs may silently ignore a new field even with the version set.
+Use offset-aware readers before distributing specs with nonzero offsets.
 
 Example:
 

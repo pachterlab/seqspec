@@ -17,7 +17,7 @@ use crate::seqspec_check::{
 };
 use crate::seqspec_file::{self, grouped_files, FileColumns, FileLocation};
 use crate::seqspec_find::{find_locations, FindLocations};
-use crate::seqspec_index::{self, try_seqspec_index, FormatError, IndexError};
+use crate::seqspec_index::{self, FormatError, IndexError};
 use crate::seqspec_info;
 use crate::seqspec_methods;
 use crate::seqspec_onlist::{self, OnlistError};
@@ -304,13 +304,14 @@ fn index_json(
     rev: bool,
 ) -> PyResult<String> {
     let spec = Assay::from_json(assay).map_err(|err| PyValueError::new_err(err.to_string()))?;
-    let coordinates = try_seqspec_index(&spec, modality, &ids, selector, rev).map_err(|err| {
-        if spec.get_libspec(modality).is_none() {
-            PyValueError::new_err(err)
-        } else {
-            PyIndexError::new_err(err)
-        }
-    })?;
+    let coordinates =
+        seqspec_index::build_index(&spec, modality, &ids, selector, rev).map_err(|err| {
+            if matches!(err, IndexError::Projection(_)) || spec.get_libspec(modality).is_none() {
+                PyValueError::new_err(err.message(modality))
+            } else {
+                PyIndexError::new_err(err.message(modality))
+            }
+        })?;
     serde_json::to_string(&coordinates).map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
@@ -329,6 +330,7 @@ fn index_select_json(
     let spec = Assay::from_json(assay).map_err(json_error)?;
     match seqspec_index::select_index(&spec, modality, selector, ids.as_deref()) {
         Ok(coords) => serde_json::to_string(&coords).map_err(json_error),
+        Err(IndexError::Projection(message)) => Err(PyValueError::new_err(message)),
         Err(IndexError::Modality | IndexError::Region(_)) => {
             spec.library_index(modality)
                 .map_err(PyValueError::new_err)?;
@@ -369,8 +371,9 @@ fn format_index(indices: &[u8], fmt: &str, subregion_type: Option<&str>) -> PyRe
 }
 
 #[pyfunction]
-fn index_non_overlapping(rows: Vec<Vec<String>>) -> Vec<Vec<bool>> {
-    seqspec_index::non_overlapping(rows.iter().map(|row| row.iter().map(String::as_str)))
+fn index_overlap_masks(indices: &[u8]) -> PyResult<Vec<Vec<bool>>> {
+    let coords: Vec<Coordinate> = serde_json::from_slice(indices).map_err(json_error)?;
+    seqspec_index::non_overlapping(&coords).map_err(PyValueError::new_err)
 }
 
 #[pyfunction]
@@ -780,6 +783,7 @@ fn format_version(info: &Bound<'_, PyAny>) -> PyResult<String> {
 
 #[pymodule]
 fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("OFFSET_VERSION", crate::read::OFFSET_VERSION)?;
     auth::register(module)?;
     edit::register(module)?;
     plot::register(module)?;
@@ -798,7 +802,7 @@ fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(index_json, module)?)?;
     module.add_function(wrap_pyfunction!(index_select_json, module)?)?;
     module.add_function(wrap_pyfunction!(format_index, module)?)?;
-    module.add_function(wrap_pyfunction!(index_non_overlapping, module)?)?;
+    module.add_function(wrap_pyfunction!(index_overlap_masks, module)?)?;
     module.add_function(wrap_pyfunction!(fgbio_operator, module)?)?;
     module.add_function(wrap_pyfunction!(index_relative_json, module)?)?;
     module.add_function(wrap_pyfunction!(index_filter_differences, module)?)?;

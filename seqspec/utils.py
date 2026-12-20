@@ -140,17 +140,20 @@ def _read_spec_bytes(
         return stream.read(), resolved, str(resolved)
 
 
+def _parse_spec_document(payload: bytes) -> dict:
+    if payload.startswith(b"\x1f\x8b"):
+        with gzip.open(io.BytesIO(payload), "rt") as stream:
+            return safe_load_strip_tags(stream)
+    return _load_yaml(payload.decode("utf-8"))
+
+
 def _load_spec_from_bytes(
     payload: bytes,
     strict: bool = True,
     spec_path: Optional[Path] = None,
     spec_source: Optional[str] = None,
 ) -> Assay:
-    if payload.startswith(b"\x1f\x8b"):
-        with gzip.open(io.BytesIO(payload), "rt") as stream:
-            data_dict = safe_load_strip_tags(stream)
-    else:
-        data_dict = _load_yaml(payload.decode("utf-8"))
+    data_dict = _parse_spec_document(payload)
 
     if strict:
         try:

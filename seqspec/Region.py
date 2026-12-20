@@ -586,6 +586,7 @@ RegionInput.model_rebuild()
 class RegionCoordinate(Region):
     start: int = 0
     stop: int = 0
+    region_offset: int = Field(default=0, ge=0, exclude_if=lambda n: n == 0)
 
     def __str__(self):
         return f"RegionCoordinate {self.name} [{region_type_display(self.region_type)}]: [{self.start}, {self.stop})"

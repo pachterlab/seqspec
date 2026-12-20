@@ -122,6 +122,17 @@ fn upgrade_assay<'py>(
     normalize: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     version.hash()?;
+    if version.eq(crate::read::OFFSET_VERSION)? {
+        return Ok(spec.clone());
+    }
+    if spec
+        .getattr("seqspec_version")?
+        .eq(crate::read::OFFSET_VERSION)?
+    {
+        return Err(PyValueError::new_err(
+            "cannot downgrade an offset-aware specification",
+        ));
+    }
     match upgrade_step(&version.str()?.to_string()).map_err(PyValueError::new_err)? {
         UpgradeStep::AddFiles => {
             add_file_records(spec, file_type)?;
@@ -134,6 +145,22 @@ fn upgrade_assay<'py>(
         upgrade_types(spec)?;
     }
     Ok(spec.clone())
+}
+
+fn validate_read_edits(spec: &Bound<'_, PyAny>, items: &[Bound<'_, PyAny>]) -> PyResult<()> {
+    if !spec
+        .getattr("seqspec_version")?
+        .eq(crate::read::OFFSET_VERSION)?
+    {
+        for item in items {
+            if item.getattr("offset")?.is_truthy()? {
+                return Err(PyValueError::new_err(
+                    "a nonzero read offset requires seqspec_version '0.6.0'",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[pyfunction]
@@ -150,13 +177,17 @@ fn insert_models(
             "Modality '{modality}' not found."
         )));
     }
+    let items = items.try_iter()?.collect::<PyResult<Vec<_>>>()?;
     let (target, field, id) = match kind {
         "region" => (
             spec.call_method1("get_libspec", (modality,))?,
             "regions",
             "region_id",
         ),
-        "read" => (spec.clone(), "sequence_spec", "read_id"),
+        "read" => {
+            validate_read_edits(spec, &items)?;
+            (spec.clone(), "sequence_spec", "read_id")
+        }
         _ => return Err(PyValueError::new_err("Unknown insertion type")),
     };
     let rows = target.getattr(field)?;
@@ -169,8 +200,7 @@ fn insert_models(
     )
     .map_err(PyValueError::new_err)?;
     let rows = rows.downcast::<PyList>()?;
-    for (n, item) in items.try_iter()?.enumerate() {
-        let item = item?;
+    for (n, item) in items.into_iter().enumerate() {
         if kind == "read" {
             item.setattr("modality", modality)?;
         }
@@ -188,6 +218,9 @@ fn assign_fields(target: &Bound<'_, PyAny>, patch: &Bound<'_, PyAny>, kind: &str
     let mut files = None;
     let keys: &[&str] = match kind {
         "read" => {
+            if patch.getattr("model_fields_set")?.contains("offset")? {
+                target.setattr("offset", patch.getattr("offset")?)?;
+            }
             if patch.getattr("model_fields_set")?.contains("files")? {
                 let inputs = patch.getattr("files")?;
                 if !inputs.is_none() {
@@ -272,10 +305,14 @@ fn modify_assay<'py>(
     patches: &Bound<'py, PyAny>,
     kind: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let patches = patches.try_iter()?.collect::<PyResult<Vec<_>>>()?;
     // Select once: a patch may change a read's modality before a second patch
     // refers to the same read. Only kit/protocol lookups recheck modality.
     let (target, field) = match kind {
-        "read" => (spec.call_method1("get_seqspec", (modality,))?, "read_id"),
+        "read" => {
+            validate_read_edits(spec, &patches)?;
+            (spec.call_method1("get_seqspec", (modality,))?, "read_id")
+        }
         "file" => (spec.call_method1("get_seqspec", (modality,))?, "file_id"),
         "region" => (spec.call_method1("get_libspec", (modality,))?, "region_id"),
         "assay" => (spec.clone(), "assay_id"),
@@ -285,8 +322,7 @@ fn modify_assay<'py>(
         "libprotocol" => (spec.getattr("library_protocol")?, "protocol_id"),
         _ => return Err(PyValueError::new_err("Unknown modification type")),
     };
-    for patch in patches.try_iter()? {
-        let patch = patch?;
+    for patch in patches {
         if !patch.hasattr(field)? {
             continue;
         }

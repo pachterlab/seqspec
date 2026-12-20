@@ -21,8 +21,8 @@ pub(crate) fn upgrade_step(version: &str) -> Result<UpgradeStep, String> {
     match version {
         "0.0.0" | "0.1.0" | "0.1.1" | "0.2.0" => Ok(UpgradeStep::AddFiles),
         "0.3.0" => Ok(UpgradeStep::BumpVersion),
-        "0.4.0" | CURRENT_SEQSPEC_VERSION => Ok(UpgradeStep::Current),
-        _ => Err(format!("Unsupported version: {version}. Must be one of ['0.0.0', '0.1.0', '0.1.1', '0.2.0', '0.3.0', '0.4.0', '0.5.0']")),
+        "0.4.0" | CURRENT_SEQSPEC_VERSION | crate::read::OFFSET_VERSION => Ok(UpgradeStep::Current),
+        _ => Err(format!("Unsupported version: {version}. Must be one of ['0.0.0', '0.1.0', '0.1.1', '0.2.0', '0.3.0', '0.4.0', '0.5.0', '0.6.0']")),
     }
 }
 
@@ -84,6 +84,15 @@ pub fn seqspec_upgrade(spec: Assay, version: &str) -> Assay {
 }
 
 pub fn try_seqspec_upgrade(spec: Assay, version: &str) -> Result<Assay, String> {
+    if version == crate::read::OFFSET_VERSION {
+        spec.validate_read_version()?;
+        return Ok(spec);
+    }
+    if spec.seqspec_version.as_deref() == Some(crate::read::OFFSET_VERSION)
+        || spec.sequence_spec.iter().any(|read| read.offset != 0)
+    {
+        return Err("cannot downgrade a read with a nonzero offset".into());
+    }
     let upgraded = match upgrade_step(version)? {
         UpgradeStep::AddFiles => upgrade_0_2_0_to_0_4_0(spec),
         UpgradeStep::BumpVersion => upgrade_0_3_0_to_0_4_0(spec),

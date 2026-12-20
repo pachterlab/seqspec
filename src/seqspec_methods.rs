@@ -143,9 +143,21 @@ pub(crate) fn format_read(read: &Read, idx: impl Display) -> String {
     } else {
         "negative"
     };
+    let description = if read.offset == 0 {
+        format!(
+            "{} cycles on the {} strand using the {} primer",
+            read.max_len, strand, read.primer_id
+        )
+    } else {
+        let unit = if read.offset == 1 { "base" } else { "bases" };
+        format!(
+            "{} retained bases on the {} strand after skipping {} {} past the {} primer",
+            read.max_len, strand, read.offset, unit, read.primer_id
+        )
+    };
     let mut s = format!(
-        "- {}: {} cycles on the {} strand using the {} primer. The following files contain the sequences in Read {}:\n",
-        read.name, read.max_len, strand, read.primer_id, idx
+        "- {}: {}. The following files contain the sequences in Read {}:\n",
+        read.name, description, idx
     );
     for (i, f) in read.files.iter().enumerate() {
         s.push_str("  ");

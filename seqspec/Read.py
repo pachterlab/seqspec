@@ -1,6 +1,6 @@
 from typing import List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 from seqspec.File import File, FileInput
 from seqspec.Region import RegionCoordinate
@@ -13,10 +13,18 @@ class Read(BaseModel):
     name: str
     modality: str
     primer_id: str
+    offset: int = Field(default=0, strict=True, ge=0, le=2**63 - 1)
     min_len: int
     max_len: int
     strand: str
     files: List[File] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.offset == 0:
+            data.pop("offset", None)
+        return data
 
     def set_files(self, files: Optional[List[File]] = None):
         self.files = [] if files is None else files
@@ -36,7 +44,10 @@ class Read(BaseModel):
         max_len=None,
         strand=None,
         files=None,
+        offset=None,
     ):
+        if offset is not None:
+            self.offset = ReadInput(offset=offset).offset
         if read_id is not None:
             self.read_id = read_id
         if name is not None:
@@ -133,6 +144,7 @@ class ReadInput(BaseModel):
     - `name`: user label; defaults to `read_id` when omitted.
     - `modality`: modality name this read belongs to (e.g., 'rna', 'atac').
     - `primer_id`: identifier of the primer initiating this read if applicable.
+    - `offset`: bases skipped in sequencing order after the primer (default 0).
     - `min_len`/`max_len`: expected observed bounds; default to 0.
     - `strand`: 'pos' or 'neg'; defaults to 'pos'.
     - `files`: optional list of `FileInput` defining associated FASTQs or other files.
@@ -162,6 +174,7 @@ class ReadInput(BaseModel):
             "Identifier for the primer used to generate this read, if relevant."
         ),
     )
+    offset: int = Field(default=0, strict=True, ge=0, le=2**63 - 1)
     min_len: Optional[int] = Field(
         default=None,
         description=(
@@ -193,6 +206,7 @@ class ReadInput(BaseModel):
             name=self.name or self.read_id or "",
             modality=self.modality or "",
             primer_id=self.primer_id or "",
+            offset=self.offset,
             min_len=self.min_len or 0,
             max_len=self.max_len or 0,
             strand=self.strand or "pos",

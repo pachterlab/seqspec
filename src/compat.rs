@@ -290,6 +290,8 @@ pub struct CompatRead {
     pub name: Option<String>,
     pub modality: Option<String>,
     pub primer_id: Option<String>,
+    #[serde(default, deserialize_with = "crate::read::deserialize_offset")]
+    pub offset: i64,
     pub min_len: Option<i64>,
     pub max_len: Option<i64>,
     pub strand: Option<String>,
@@ -299,7 +301,7 @@ pub struct CompatRead {
 impl CompatRead {
     fn into_read(self) -> Read {
         let read_id = self.read_id.unwrap_or_default();
-        Read::new(
+        let mut read = Read::new(
             read_id.clone(),
             self.name.unwrap_or_else(|| read_id.clone()),
             self.modality.unwrap_or_default(),
@@ -312,7 +314,9 @@ impl CompatRead {
                 .into_iter()
                 .map(CompatFile::into_file)
                 .collect(),
-        )
+        );
+        read.offset = self.offset;
+        read
     }
 }
 

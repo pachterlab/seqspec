@@ -110,7 +110,10 @@ pub fn run_index(args: &IndexArgs) {
             std::process::exit(1);
         });
     if args.no_overlap {
-        index = filter_index_no_overlap(index);
+        index = filter_index_no_overlap(index).unwrap_or_else(|err| {
+            eprintln!("Cannot exclude overlaps: {err}");
+            std::process::exit(1);
+        });
     }
     let fmt = try_format_index(&index, &args.tool, args.subregion_type.as_deref()).unwrap_or_else(
         |err| {
@@ -150,12 +153,17 @@ pub fn try_seqspec_index(
     idtype: &str,
     rev: bool,
 ) -> Result<Vec<Coordinate>, String> {
-    let mut indices = select_index(spec, modality, idtype, (!ids.is_empty()).then_some(ids))
-        .map_err(|err| match err {
-            IndexError::Modality => format!("Modality '{modality}' not found"),
-            IndexError::Region(id) => format!("Region '{id}' not found in modality '{modality}'"),
-            IndexError::Read(id, err) => format!("Read '{id}': {}", err.message(modality, &id)),
-        })?;
+    build_index(spec, modality, ids, idtype, rev).map_err(|err| err.message(modality))
+}
+
+pub(crate) fn build_index(
+    spec: &Assay,
+    modality: &str,
+    ids: &[String],
+    idtype: &str,
+    rev: bool,
+) -> Result<Vec<Coordinate>, IndexError> {
+    let mut indices = select_index(spec, modality, idtype, (!ids.is_empty()).then_some(ids))?;
     if rev {
         for index in &mut indices {
             index.rcv.reverse();
@@ -166,9 +174,21 @@ pub fn try_seqspec_index(
 
 #[derive(Debug)]
 pub(crate) enum IndexError {
+    Projection(String),
     Modality,
     Region(String),
     Read(String, utils::ReadMappingError),
+}
+
+impl IndexError {
+    pub(crate) fn message(self, modality: &str) -> String {
+        match self {
+            Self::Modality => format!("Modality '{modality}' not found"),
+            Self::Region(id) => format!("Region '{id}' not found in modality '{modality}'"),
+            Self::Read(id, err) => format!("Read '{id}': {}", err.message(modality, &id)),
+            Self::Projection(message) => message,
+        }
+    }
 }
 
 // The by-ID helpers distinguish an empty selection from an unfiltered query.
@@ -178,6 +198,8 @@ pub(crate) fn select_index(
     selector: &str,
     ids: Option<&[String]>,
 ) -> Result<Vec<Coordinate>, IndexError> {
+    spec.validate_read_version()
+        .map_err(IndexError::Projection)?;
     match (selector, ids) {
         ("file", None) => get_index_by_files(spec, modality),
         ("read", None) => get_index_by_reads(spec, modality),
@@ -322,6 +344,7 @@ fn get_coordinate_by_region_id(
         query_type: "Region".to_string(),
         rcv: cuts,
         strand: "pos".to_string(),
+        offset: 0,
     })
 }
 
@@ -332,36 +355,67 @@ fn get_coordinate_by_read_id(
 ) -> Result<Coordinate, IndexError> {
     let (read, rgns) = utils::try_map_read_id_to_regions(spec, modality, read_id)
         .map_err(|err| IndexError::Read(read_id.to_owned(), err))?;
-    let rcs: Vec<RegionCoordinate> = utils::project_regions_to_coordinates(rgns);
-    let new_rcs: Vec<RegionCoordinate> = utils::itx_read(rcs, 0, read.max_len);
+    let new_rcs = utils::index_read_regions(&read, rgns).map_err(IndexError::Projection)?;
     Ok(Coordinate {
         query_id: read.read_id,
         query_name: read.name,
         query_type: "Read".to_string(),
         rcv: new_rcs,
         strand: read.strand,
+        offset: read.offset,
     })
 }
 // Return one flag per cut so Python can keep the original coordinate objects.
-pub(crate) fn non_overlapping<'a>(
-    rows: impl Iterator<Item = impl Iterator<Item = &'a str>>,
-) -> Vec<Vec<bool>> {
-    let mut seen = HashSet::new();
-    rows.map(|ids| ids.map(|id| seen.insert(id)).collect())
-        .collect()
+pub(crate) fn non_overlapping(indices: &[Coordinate]) -> Result<Vec<Vec<bool>>, String> {
+    if indices.iter().all(|c| c.offset == 0) {
+        let mut seen = HashSet::new();
+        return Ok(indices
+            .iter()
+            .map(|c| {
+                c.rcv
+                    .iter()
+                    .map(|r| seen.insert(&r.region.region_id))
+                    .collect()
+            })
+            .collect());
+    }
+    let mut seen = std::collections::HashMap::<&str, Vec<Option<(i64, i64)>>>::new();
+    let mut masks = Vec::new();
+    for coord in indices {
+        let mut mask = Vec::new();
+        for cut in &coord.rcv {
+            let id = &cut.region.region_id;
+            let span = cut.source_interval(&coord.strand);
+            let previous = seen.entry(id).or_default();
+            let mut keep = true;
+            for &other in previous.iter() {
+                match (span, other) {
+                    (Some(a), Some(b)) if a == b => keep = false,
+                    (Some((a, b)), Some((c, d))) if b <= c || d <= a => (),
+                    _ => {
+                        return Err(format!(
+                        "cannot drop a partial or uncertain overlap in '{id}' without losing bases"
+                    ))
+                    }
+                }
+            }
+            if keep {
+                previous.push(span);
+            }
+            mask.push(keep);
+        }
+        masks.push(mask);
+    }
+    Ok(masks)
 }
 
-fn filter_index_no_overlap(mut indices: Vec<Coordinate>) -> Vec<Coordinate> {
-    let masks = non_overlapping(
-        indices
-            .iter()
-            .map(|c| c.rcv.iter().map(|r| r.region.region_id.as_str())),
-    );
+fn filter_index_no_overlap(mut indices: Vec<Coordinate>) -> Result<Vec<Coordinate>, String> {
+    let masks = non_overlapping(&indices)?;
     for (coord, mask) in indices.iter_mut().zip(masks) {
         let mut flags = mask.into_iter();
         coord.rcv.retain(|_| flags.next() == Some(true));
     }
-    indices
+    Ok(indices)
 }
 
 pub(crate) fn fgbio_operator(region_type: &RegionTypeValue) -> Result<char, String> {
@@ -1081,7 +1135,7 @@ mod tests {
         let modality = "rna".to_string();
         let indices = get_index_by_reads(&spec, &modality).unwrap();
         let orig_count: usize = indices.iter().map(|i| i.rcv.len()).sum();
-        let filtered = filter_index_no_overlap(indices);
+        let filtered = filter_index_no_overlap(indices).unwrap();
         // Non-overlapping DOGMA RNA reads should be unchanged.
         let filt_count: usize = filtered.iter().map(|i| i.rcv.len()).sum();
         assert_eq!(filt_count, orig_count);
@@ -1094,7 +1148,7 @@ mod tests {
         ));
         let modality = "rna".to_string();
         let indices = get_index_by_reads(&spec, &modality).unwrap();
-        let filtered = filter_index_no_overlap(indices);
+        let filtered = filter_index_no_overlap(indices).unwrap();
 
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].query_id, "rna_R1");

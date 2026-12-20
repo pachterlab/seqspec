@@ -1,7 +1,7 @@
 from typing import Iterable, List, Optional, Type, Union
 
 import yaml
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 from seqspec import _native
 from seqspec.Read import Read, ReadInput
@@ -240,6 +240,33 @@ class Assay(BaseModel):
     _spec_path: Optional[str] = PrivateAttr(default=None)
     _spec_source: Optional[str] = PrivateAttr(default=None)
 
+    @model_validator(mode="after")
+    def validate_read_version(self):
+        version = self.seqspec_version
+        if version not in (
+            None,
+            "0.0.0",
+            "0.1.0",
+            "0.1.1",
+            "0.2.0",
+            "0.3.0",
+            "0.4.0",
+            "0.5.0",
+            "0.6.0",
+        ):
+            raise ValueError(f"unsupported seqspec_version '{version}'")
+        if version != "0.6.0" and any(read.offset for read in self.sequence_spec):
+            raise ValueError("a nonzero read offset requires seqspec_version '0.6.0'")
+        if (
+            version == "0.6.0"
+            and _native.core is not None
+            and getattr(_native.core, "OFFSET_VERSION", None) != version
+        ):
+            raise ValueError(
+                "seqspec 0.6.0 files require a newer Rust extension; rebuild or reinstall seqspec"
+            )
+        return self
+
     def model_post_init(self, __context) -> None:
         self.normalize_protocols_kits()
 
@@ -264,6 +291,7 @@ Regions:
         return s
 
     def to_YAML(self, fname: Optional[str] = None):
+        self.validate_read_version()
         yaml_str = yaml.dump(self.model_dump(mode="json"), sort_keys=False)
         if fname is None:
             return yaml_str

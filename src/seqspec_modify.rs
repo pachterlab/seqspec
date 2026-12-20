@@ -51,7 +51,10 @@ pub struct ModifyArgs {
 
 pub fn run_modify(args: &ModifyArgs) {
     validate_modify_args(args);
-    let mut spec = utils::load_spec(&args.yaml);
+    let mut spec = utils::load_spec_path(&args.yaml).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
 
     let keys: Vec<Value> = serde_json::from_str(&args.keys).unwrap_or_else(|err| {
         eprintln!("--keys must be a JSON array: {err}");
@@ -143,6 +146,18 @@ fn read_patch_files(patch: &Value) -> Result<Option<Vec<File>>, String> {
 }
 
 fn modify_reads(spec: &mut Assay, modality: &str, keys: &[Value]) -> Result<(), String> {
+    for patch in keys {
+        if let Some(offset) = patch.get("offset") {
+            if !matches!(offset.as_i64(), Some(0..)) {
+                return Err("read offset must be a nonnegative integer".to_string());
+            }
+            if offset.as_i64() != Some(0)
+                && spec.seqspec_version.as_deref() != Some(crate::read::OFFSET_VERSION)
+            {
+                return Err("a nonzero read offset requires seqspec_version '0.6.0'".into());
+            }
+        }
+    }
     // Validate the entire batch before replacing any file lists.
     let files = keys
         .iter()
@@ -167,6 +182,9 @@ fn modify_reads(spec: &mut Assay, modality: &str, keys: &[Value]) -> Result<(), 
                 vstr(patch, "strand"),
                 files_opt,
             );
+            if let Some(offset) = vi64(patch, "offset") {
+                rd.offset = offset;
+            }
         }
     }
     Ok(())

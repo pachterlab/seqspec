@@ -28,6 +28,13 @@ We have multiple tutorials to get you up and running with `seqspec`:
 - `seqspec print -f seqspec-html` writes a self-contained HTML view of the library and reads.
 - `seqspec build` is deprecated.
 
+## Read offsets
+
+The development version accepts an optional `offset` next to `primer_id` in a
+read. Use file version `0.6.0` when bases between the primer and the first
+FASTQ base were skipped. Existing files need no edits. See the
+[example and compatibility notes](docs/SPECIFICATION.md#read-offsets).
+
 ## Citation
 
 The `seqspec` format and tool are described in this [publication](https://doi.org/10.1093/bioinformatics/btae168). If you use `seqspec` please cite

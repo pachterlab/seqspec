@@ -1,6 +1,6 @@
 use crate::auth::RemoteAccess;
 use crate::models::assay::Assay;
-use crate::models::region::{Region, RegionCoordinate};
+use crate::models::region::Region;
 use crate::models::region_type::{
     is_ontology_term, is_valid_ontology_term, known_region_type_terms, UNKNOWN_REGION_TYPE,
 };
@@ -203,8 +203,8 @@ fn filter_errors(errors: Vec<ErrorObj>, filter_type: &str) -> Vec<ErrorObj> {
 
 /// Run structural checks only, without schema validation or external resource checks.
 pub fn seqspec_check_structural(spec: &Assay) -> Vec<ErrorObj> {
-    let errors: Vec<ErrorObj> = Vec::new();
-    let idx = 0usize;
+    let mut errors: Vec<ErrorObj> = Vec::new();
+    let mut idx = 0usize;
 
     macro_rules! run {
         ($f:ident, $errors:expr) => {{
@@ -213,6 +213,9 @@ pub fn seqspec_check_structural(spec: &Assay) -> Vec<ErrorObj> {
         }};
     }
 
+    if let Err(message) = spec.validate_read_version() {
+        push_error(&mut errors, &mut idx, "check_read_lengths", message, "read");
+    }
     let errors = run!(check_region_types, errors);
     let errors = run!(check_unique_modalities, errors);
     let errors = run!(check_region_ids_modalities, errors);
@@ -1045,8 +1048,15 @@ fn check_read_length_against_library(
             leaves[..pidx].to_vec()
         };
 
-        let sum_max: i64 = elements.iter().map(|o| o.max_len).sum();
-        if read.max_len > sum_max {
+        let sum_max: i128 = elements.iter().map(|o| i128::from(o.max_len)).sum();
+        if read.offset != 0
+            && (read.offset.checked_add(read.max_len).is_none()
+                || i128::from(read.offset) + i128::from(read.max_len) > sum_max)
+        {
+            push_error(&mut errors, &mut idx, "check_read_length_against_library",
+                format!("'{}' offset={} + max_len={} exceeds available sequence (max_sum={}) at primer '{}'",
+                    read.read_id, read.offset, read.max_len, sum_max, read.primer_id), "read");
+        } else if i128::from(read.max_len) > sum_max {
             let where_str = if read.strand == "pos" {
                 "after"
             } else {
@@ -1074,7 +1084,7 @@ fn check_overlapping_read_regions(
 ) -> (Vec<ErrorObj>, usize) {
     for modality in &spec.modalities {
         let reads = spec.get_seqspec(modality);
-        let mut projected_reads: Vec<(String, Vec<RegionCoordinate>)> = Vec::new();
+        let mut projected_reads = Vec::new();
 
         for read in reads {
             let Ok((mapped_read, regions)) =
@@ -1083,28 +1093,46 @@ fn check_overlapping_read_regions(
                 continue;
             };
 
-            let region_coordinates = utils::project_regions_to_coordinates(regions);
-            let clipped = utils::itx_read(region_coordinates, 0, mapped_read.max_len);
-            projected_reads.push((mapped_read.read_id, clipped));
+            let clipped = if mapped_read.offset == 0 {
+                utils::index_read_regions(&mapped_read, regions).unwrap_or_default()
+            } else {
+                let Ok((exact, uncertain)) = utils::project_read_regions(&mapped_read, regions)
+                else {
+                    continue; // Length and overflow errors are reported above.
+                };
+                if !uncertain.is_empty() {
+                    push_warning(&mut errors, &mut idx, "check_overlapping_read_regions",
+                        format!("read '{}' has indeterminate source slices after its offset; resolve variable region lengths to check all overlaps", mapped_read.read_id), "read");
+                }
+                exact
+            };
+            projected_reads.push((mapped_read, clipped));
         }
 
         for left_idx in 0..projected_reads.len() {
             for right_idx in left_idx + 1..projected_reads.len() {
-                let (left_read_id, left_regions) = &projected_reads[left_idx];
-                let (right_read_id, right_regions) = &projected_reads[right_idx];
-                let right_region_ids: HashSet<String> = right_regions
-                    .iter()
-                    .map(|region| region.region.region_id.clone())
-                    .collect();
-                let mut shared_region_ids: Vec<String> = Vec::new();
-                let mut seen_region_ids: HashSet<String> = HashSet::new();
-
+                let (left, left_regions) = &projected_reads[left_idx];
+                let (right, right_regions) = &projected_reads[right_idx];
+                let mut shared_region_ids = Vec::new();
+                let mut possible = false;
                 for region in left_regions {
-                    let region_id = region.region.region_id.clone();
-                    if right_region_ids.contains(&region_id)
-                        && seen_region_ids.insert(region_id.clone())
-                    {
-                        shared_region_ids.push(region_id);
+                    let id = &region.region.region_id;
+                    let Some(other) = right_regions.iter().find(|c| c.region.region_id == *id)
+                    else {
+                        continue;
+                    };
+                    if left.offset != 0 || right.offset != 0 {
+                        match (
+                            region.source_interval(&left.strand),
+                            other.source_interval(&right.strand),
+                        ) {
+                            (Some((a, b)), Some((c, d))) if b <= c || d <= a => continue,
+                            (Some(_), Some(_)) => (),
+                            _ => possible = true,
+                        }
+                    }
+                    if !shared_region_ids.contains(id) {
+                        shared_region_ids.push(id.clone());
                     }
                 }
 
@@ -1122,8 +1150,8 @@ fn check_overlapping_read_regions(
                     &mut idx,
                     "check_overlapping_read_regions",
                     format!(
-                        "reads '{}' and '{}' in modality '{}' both cover region(s) {}. Downstream tools may require explicit overlap handling such as `seqspec index --no-overlap`",
-                        left_read_id, right_read_id, modality, region_list
+                        "reads '{}' and '{}' in modality '{}' {} region(s) {}. Downstream tools may require explicit overlap handling such as `seqspec index --no-overlap`",
+                        left.read_id, right.read_id, modality, if possible { "may overlap in" } else { "both cover" }, region_list
                     ),
                     "read",
                 );

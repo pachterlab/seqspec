@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict
 
 from seqspec.Assay import Assay
-from seqspec.utils import is_remote_source, load_spec
+from seqspec.utils import _parse_spec_document, _read_spec_bytes, is_remote_source
 
 from . import __version__, _native
 
@@ -64,8 +64,9 @@ def run_version(parser: ArgumentParser, args: Namespace) -> None:
     """Run the version command."""
     validate_version_args(parser, args)
 
-    spec = load_spec(args.yaml, auth_profile=args.auth_profile)
-    vinfo = seqspec_version(spec)
+    payload, _, _ = _read_spec_bytes(args.yaml, auth_profile=args.auth_profile)
+    doc = _parse_spec_document(payload)
+    vinfo = {"tool_version": __version__, "file_version": doc.get("seqspec_version")}
     finfo = format_version(vinfo)
 
     if args.output:

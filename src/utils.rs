@@ -116,22 +116,52 @@ pub fn load_spec_path(spec: &Path) -> Result<Assay> {
     load_spec_reader(reader)
 }
 
-pub fn load_spec_bytes(bytes: &[u8]) -> Result<Assay> {
-    let reader: Box<dyn IoRead> = if bytes.starts_with(&[0x1f, 0x8b]) {
-        Box::new(MultiGzDecoder::new(Cursor::new(bytes.to_vec())))
+fn document_reader(bytes: &[u8]) -> Box<dyn IoRead + '_> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        Box::new(MultiGzDecoder::new(Cursor::new(bytes)))
     } else {
-        Box::new(Cursor::new(bytes.to_vec()))
-    };
+        Box::new(Cursor::new(bytes))
+    }
+}
 
-    load_spec_reader(reader)
+pub fn load_spec_bytes(bytes: &[u8]) -> Result<Assay> {
+    load_spec_reader(document_reader(bytes))
+}
+
+/// Inspect metadata without interpreting a possibly newer read model.
+#[derive(serde::Deserialize)]
+pub struct SpecHeader {
+    pub seqspec_version: Option<String>,
+    #[serde(default)]
+    pub assay_id: String,
+}
+
+pub fn spec_header(bytes: &[u8]) -> Result<SpecHeader> {
+    let raw = serde_yaml::from_reader(document_reader(bytes))?;
+    Ok(serde_yaml::from_value(strip_yaml_tags(raw))?)
+}
+
+pub(crate) fn file_version(source: &str, remote_access: &RemoteAccess) -> Result<String> {
+    let bytes = if is_remote_source(source) {
+        remote_access.with_reader(source, |mut reader| {
+            let mut data = Vec::new();
+            reader.read_to_end(&mut data)?;
+            Ok(data)
+        })?
+    } else {
+        std::fs::read(source)?
+    };
+    Ok(spec_header(&bytes)?.seqspec_version.unwrap_or_default())
 }
 
 pub fn load_spec_reader<R: IoRead>(reader: R) -> Result<Assay> {
     let raw: Value = serde_yaml::from_reader(reader).context("Could not read values.")?;
-    let spec: AssayCompat =
-        serde_yaml::from_value(strip_yaml_tags(raw)).context("Could not read values.")?;
+    let spec: AssayCompat = serde_yaml::from_value(strip_yaml_tags(raw))
+        .map_err(|err| anyhow::anyhow!("Could not read values: {err}"))?;
 
-    Ok(spec.into_assay())
+    let spec = spec.into_assay();
+    spec.validate_read_version().map_err(anyhow::Error::msg)?;
+    Ok(spec)
 }
 
 pub fn load_spec_source(source: &str, remote_access: &RemoteAccess) -> Result<Assay> {
@@ -363,6 +393,91 @@ pub(crate) fn read_region_paths<'a>(
         leaves.drain(..=index);
     }
     Ok((read, leaves))
+}
+
+/// A region whose observed bases cannot be inferred from the declared lengths.
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+pub struct IndeterminateRegion {
+    pub region_id: String,
+    pub start_min: i64,
+    pub start_max: i64,
+    pub stop_min: i64,
+    pub stop_max: i64,
+}
+
+/// Project strand-ordered regions into FASTQ coordinates. Never shorten the
+/// source region: a clipped fixed sequence or onlist needs its original span.
+pub fn project_read_regions(
+    read: &Read,
+    regions: Vec<Region>,
+) -> Result<(Vec<RegionCoordinate>, Vec<IndeterminateRegion>), String> {
+    let overflow = || format!("read '{}' coordinate overflow", read.read_id);
+    if read.offset < 0 || read.max_len < 0 {
+        return Err(format!(
+            "invalid read length or offset for '{}'",
+            read.read_id
+        ));
+    }
+    let end = read.offset.checked_add(read.max_len).ok_or_else(overflow)?;
+    let local = |x: i64| (x - read.offset).clamp(0, read.max_len);
+    let (mut lo, mut hi) = (0_i64, 0_i64);
+    let mut exact = Vec::new();
+    let mut uncertain = Vec::new();
+    for region in regions {
+        if lo >= end {
+            break;
+        }
+        if region.min_len < 0 || region.max_len < region.min_len {
+            return Err(format!("invalid length for region '{}'", region.region_id));
+        }
+        let next_lo = lo.checked_add(region.min_len).ok_or_else(overflow)?;
+        let next_hi = hi.checked_add(region.max_len).ok_or_else(overflow)?;
+        if read.max_len > 0 && next_hi > read.offset && region.max_len > 0 {
+            // Two possible starts before FASTQ base 0 can yield identical
+            // read-local endpoints but different source slices.
+            if lo == hi && local(next_lo) == local(next_hi) {
+                let mut cut = RegionCoordinate::new(region, local(lo), local(next_hi));
+                cut.region_offset = (read.offset - lo).max(0);
+                exact.push(cut);
+            } else {
+                uncertain.push(IndeterminateRegion {
+                    region_id: region.region_id,
+                    start_min: local(lo),
+                    start_max: local(hi),
+                    stop_min: local(next_lo),
+                    stop_max: local(next_hi),
+                });
+            }
+        }
+        lo = next_lo;
+        hi = next_hi;
+    }
+    if read.offset > 0 && hi < end {
+        return Err(format!(
+            "read '{}' offset + max_len exceeds available sequence",
+            read.read_id
+        ));
+    }
+    Ok((exact, uncertain))
+}
+
+pub(crate) fn index_read_regions(
+    read: &Read,
+    regions: Vec<Region>,
+) -> Result<Vec<RegionCoordinate>, String> {
+    if read.offset == 0 {
+        // Legacy indexes use the maximum-length layout, even for variable reads.
+        return Ok(itx_read(
+            project_regions_to_coordinates(regions),
+            0,
+            read.max_len,
+        ));
+    }
+    let (exact, uncertain) = project_read_regions(read, regions)?;
+    if let Some(region) = uncertain.first() {
+        return Err(format!("read '{}' offset gives an indeterminate slice of '{}'; resolve variable lengths before indexing", read.read_id, region.region_id));
+    }
+    Ok(exact)
 }
 
 /// Given an ordered list of Regions, produce contiguous RegionCoordinates

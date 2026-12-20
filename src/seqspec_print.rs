@@ -185,13 +185,14 @@ pub(crate) fn strand_lines(
 
         let cuts: Vec<RegionCoordinate> = utils::project_regions_to_coordinates(leaves);
         let primer_pos = &cuts[primer_idx];
+        let (start, _) = read.window(primer_pos.start, primer_pos.stop)?;
         let arrow = padding('-', read.max_len.saturating_sub(1))?;
 
         if read.strand == "pos" {
-            let ws = padding(' ', primer_pos.stop.saturating_sub(1))?;
+            let ws = padding(' ', start.saturating_sub(1))?;
             positive.push(format!("{}|{}>({}) {}", ws, arrow, idx + 1, read.read_id));
         } else if read.strand == "neg" {
-            let ws = padding(' ', primer_pos.start.saturating_sub(read.max_len))?;
+            let ws = padding(' ', start)?;
             negative.push(format!("{}<{}|({}) {}", ws, arrow, idx + 1, read.read_id));
         }
     }

@@ -135,16 +135,48 @@ impl Assay {
         }
     }
 
+    pub fn validate_read_version(&self) -> Result<(), String> {
+        let version = self.seqspec_version.as_deref().unwrap_or("0.0.0");
+        if crate::seqspec_upgrade::upgrade_step(version).is_err() {
+            return Err(format!("unsupported seqspec_version '{version}'"));
+        }
+        self.validate_offsets(&self.sequence_spec)
+    }
+
+    fn validate_offsets(&self, reads: &[Read]) -> Result<(), String> {
+        for read in reads {
+            if read.offset < 0 {
+                return Err(format!("read '{}' has a negative offset", read.read_id));
+            }
+            if read.offset != 0
+                && self.seqspec_version.as_deref() != Some(crate::read::OFFSET_VERSION)
+            {
+                return Err(format!(
+                    "read '{}' has a nonzero offset; use seqspec_version '0.6.0'",
+                    read.read_id
+                ));
+            }
+        }
+        Ok(())
+    }
+
     // JSON I/O --------------------------------------------------------
     pub fn from_json(json_str: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(json_str)
+        let spec: Self = serde_json::from_str(json_str)?;
+        spec.validate_read_version()
+            .map_err(serde::de::Error::custom)?;
+        Ok(spec)
     }
 
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        self.validate_read_version()
+            .map_err(serde::ser::Error::custom)?;
         serde_json::to_string(self)
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, std::io::Error> {
+        self.validate_read_version()
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
         serde_yaml::to_string(self)
             .map(|s| s.into_bytes())
             .map_err(|e| {
@@ -155,12 +187,15 @@ impl Assay {
             })
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, std::io::Error> {
-        serde_yaml::from_slice(bytes).map_err(|e| {
+        let spec: Self = serde_yaml::from_slice(bytes).map_err(|e| {
             Error::new(
                 ErrorKind::InvalidData,
                 format!("failed to parse assay YAML: {e}"),
             )
-        })
+        })?;
+        spec.validate_read_version()
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        Ok(spec)
     }
 
     // Core helpers ----------------------------------------------------
@@ -258,6 +293,7 @@ impl Assay {
             return Err(format!("Modality '{modality}' not found"));
         }
 
+        self.validate_offsets(&reads)?;
         // set modality on incoming reads (reuses allocation)
         let modality_owned = modality.to_owned();
         for r in &mut reads {

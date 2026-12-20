@@ -9,7 +9,7 @@ from argparse import SUPPRESS, ArgumentParser, Namespace, RawTextHelpFormatter
 from pathlib import Path
 from typing import List, Optional
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter
 
 from seqspec import _native
 from seqspec.Assay import Assay
@@ -52,6 +52,7 @@ class Coordinate(BaseModel):
     query_type: str
     rcv: List[RegionCoordinate]
     strand: str = "pos"
+    offset: int = Field(default=0, ge=0, exclude_if=lambda n: n == 0)
 
 
 _COORDINATES = TypeAdapter(list[Coordinate])
@@ -272,10 +273,8 @@ def run_index(parser: ArgumentParser, args: Namespace) -> None:
 
 
 def filter_index_no_overlap(indices: List[Coordinate]) -> List[Coordinate]:
-    """Keep the first occurrence of each region ID, updating the input in place."""
-    masks = _core().index_non_overlapping(
-        [[cut.region_id for cut in coord.rcv] for coord in indices]
-    )
+    """Drop duplicate slices in place, retaining ID-based behavior for legacy reads."""
+    masks = _core().index_overlap_masks(_COORDINATES.dump_json(indices))
     for coord, mask in zip(indices, masks):
         coord.rcv = [cut for cut, keep in zip(coord.rcv, mask) if keep]
     return indices

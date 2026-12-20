@@ -36,11 +36,14 @@ pub fn run_version(args: &VersionArgs) {
         std::process::exit(1);
     });
     validate_version_args(args, &remote_access);
-    let spec = utils::load_spec_source(&args.yaml, &remote_access).unwrap_or_else(|err| {
+    let file_version = utils::file_version(&args.yaml, &remote_access).unwrap_or_else(|err| {
         eprintln!("{}", err);
         std::process::exit(1);
     });
-    let vinfo = seqspec_version(&spec);
+    let vinfo = VersionInfo {
+        tool_version: env!("CARGO_PKG_VERSION").into(),
+        file_version,
+    };
     let out = format_version(&vinfo);
 
     match args.output.as_deref() {

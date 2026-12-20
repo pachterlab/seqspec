@@ -151,6 +151,19 @@ pub(crate) fn onlist_paths(
                     }
                     ReadMappingError::Modality(msg) => OnlistError::Value(msg),
                 })?;
+            if read.offset != 0 {
+                let regions = paths.iter().map(|p| spec.region_at(p).clone()).collect();
+                let projected =
+                    utils::index_read_regions(read, regions).map_err(OnlistError::Value)?;
+                paths.retain(|p| {
+                    let region = spec.region_at(p);
+                    region.onlist.is_some()
+                        && projected
+                            .iter()
+                            .any(|c| c.region.region_id == region.region_id)
+                });
+                return Ok(paths);
+            }
             // The read selector clips to [0, max_len). Count every region,
             // including those without an onlist, when advancing the offset.
             let mut stop = 0i128;

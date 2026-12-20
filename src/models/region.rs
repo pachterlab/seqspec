@@ -386,14 +386,34 @@ pub struct RegionCoordinate {
     pub region: Region,
     pub start: i64,
     pub stop: i64,
+    /// First observed base within the region, after orienting it like the read.
+    #[serde(default, skip_serializing_if = "crate::read::is_zero")]
+    pub region_offset: i64,
 }
 
 impl RegionCoordinate {
+    /// Relative to the stored strand. A variable-length region has no single
+    /// right boundary from which to measure a reverse read.
+    pub fn source_interval(&self, strand: &str) -> Option<(i64, i64)> {
+        let a = self.region_offset;
+        let b = a.checked_add(self.stop.checked_sub(self.start)?)?;
+        let width = self.region.max_len;
+        if a < 0 || b < a || b > width {
+            return None;
+        }
+        match strand {
+            "pos" => Some((a, b)),
+            "neg" if self.region.min_len == width => Some((width - b, width - a)),
+            _ => None,
+        }
+    }
+
     pub fn new(region: Region, start: i64, stop: i64) -> Self {
         Self {
             region,
             start,
             stop,
+            region_offset: 0,
         }
     }
 
@@ -437,11 +457,7 @@ impl RegionCoordinate {
             regions: Vec::new(),
         };
 
-        Some(Self {
-            region: new_region,
-            start: new_start,
-            stop: new_stop,
-        })
+        Some(Self::new(new_region, new_start, new_stop))
     }
 }
 

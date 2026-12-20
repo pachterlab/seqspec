@@ -2,12 +2,33 @@ use crate::models::file::File;
 use crate::models::region::RegionCoordinate;
 use serde::{Deserialize, Serialize};
 
+pub const OFFSET_VERSION: &str = "0.6.0";
+
+pub(crate) fn deserialize_offset<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    let n = i64::deserialize(d)?;
+    if n < 0 {
+        return Err(serde::de::Error::custom("read offset must be nonnegative"));
+    }
+    Ok(n)
+}
+
+pub(crate) fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Read {
     pub read_id: String,
     pub name: String,
     pub modality: String,
     pub primer_id: String,
+    /// Unreported bases between the primer and FASTQ base zero, in read order.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_offset",
+        skip_serializing_if = "is_zero"
+    )]
+    pub offset: i64,
     pub min_len: i64,
     pub max_len: i64,
     /// "pos" | "neg"
@@ -35,10 +56,43 @@ impl Read {
             name,
             modality,
             primer_id,
+            offset: 0,
             min_len,
             max_len,
             strand,
             files,
+        }
+    }
+
+    /// Coordinates on the stored molecule, including for a reverse read.
+    pub fn window(&self, primer_start: i64, primer_stop: i64) -> Result<(i64, i64), String> {
+        if self.offset < 0 || self.max_len < 0 {
+            return Err(format!(
+                "read '{}' has a negative offset or length",
+                self.read_id
+            ));
+        }
+        let overflow = || format!("read '{}' coordinate overflow", self.read_id);
+        match self.strand.as_str() {
+            "pos" => {
+                let start = primer_stop.checked_add(self.offset).ok_or_else(overflow)?;
+                Ok((start, start.checked_add(self.max_len).ok_or_else(overflow)?))
+            }
+            "neg" => {
+                let end = primer_start.checked_sub(self.offset).ok_or_else(overflow)?;
+                let start = end.checked_sub(self.max_len).ok_or_else(overflow)?;
+                if self.offset != 0 && start < 0 {
+                    return Err(format!(
+                        "read '{}' extends before the molecule",
+                        self.read_id
+                    ));
+                }
+                Ok((start, end))
+            }
+            strand => Err(format!(
+                "read '{}' has unsupported strand '{strand}'",
+                self.read_id
+            )),
         }
     }
 

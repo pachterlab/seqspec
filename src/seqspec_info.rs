@@ -235,7 +235,7 @@ fn cell(v: &Value) -> String {
     }
 }
 
-fn format_read(read: &Value) -> Result<String, InfoError> {
+fn format_read(read: &Value, show_offset: bool) -> Result<String, InfoError> {
     let files = field(read, "files")?;
     let ids = if files.is_null() {
         Vec::new()
@@ -258,6 +258,9 @@ fn format_read(read: &Value) -> Result<String, InfoError> {
     .map(|key| field(read, key).map(cell))
     .collect::<Result<Vec<_>, _>>()?;
     row.push(ids.join(","));
+    if show_offset {
+        row.push(read.get("offset").map(cell).unwrap_or_else(|| "0".into()));
+    }
     Ok(row.join("\t"))
 }
 
@@ -301,8 +304,10 @@ pub(crate) fn format_info(data: &Value, key: &str, fmt: &str) -> Result<String, 
                 .join("\t"))
         }
         "sequence_spec" => {
-            for read in items(data)? {
-                lines.push(format_read(read)?);
+            let reads = items(data)?;
+            let show_offset = reads.iter().any(|read| read.get("offset").is_some());
+            for read in reads {
+                lines.push(format_read(read, show_offset)?);
             }
         }
         "library_spec" => {

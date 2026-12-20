@@ -58,12 +58,18 @@ pub struct InsertArgs {
 
 pub fn run_insert(args: &InsertArgs) {
     validate_insert_args(args);
-    let mut spec = utils::load_spec(&args.yaml);
+    let mut spec = utils::load_spec_path(&args.yaml).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
 
     let payload = parse_resource(&args.resource);
     match args.selector.as_str() {
         "read" => {
-            let reads = load_reads_from_value(&payload, &args.modality);
+            let reads = load_reads_from_value(&payload, &args.modality).unwrap_or_else(|err| {
+                eprintln!("{err}");
+                std::process::exit(1);
+            });
             spec = seqspec_insert_reads(spec, &args.modality, reads, args.after.as_deref())
                 .unwrap_or_else(|err| {
                     eprintln!("{err}");
@@ -148,6 +154,8 @@ struct ReadInput {
     read_id: Option<String>,
     name: Option<String>,
     primer_id: Option<String>,
+    #[serde(default, deserialize_with = "crate::read::deserialize_offset")]
+    offset: i64,
     min_len: Option<i64>,
     max_len: Option<i64>,
     strand: Option<String>,
@@ -163,7 +171,7 @@ impl ReadInput {
             .as_ref()
             .map(|v| v.iter().map(|f| f.to_file()).collect())
             .unwrap_or_default();
-        Some(Read::new(
+        let mut read = Read::new(
             read_id,
             name,
             modality.to_string(),
@@ -172,7 +180,9 @@ impl ReadInput {
             self.max_len.unwrap_or(0),
             self.strand.clone().unwrap_or_else(|| "pos".to_string()),
             files,
-        ))
+        );
+        read.offset = self.offset;
+        Some(read)
     }
 }
 
@@ -216,23 +226,22 @@ impl RegionInput {
     }
 }
 
-fn load_reads_from_value(val: &Value, modality: &str) -> Vec<Read> {
+fn load_reads_from_value(val: &Value, modality: &str) -> Result<Vec<Read>, String> {
+    let message = "--resource must be an array of reads or a mapping with key 'reads'";
     let arr = match val {
         Value::Array(items) => items,
-        Value::Object(map) => map
-            .get("reads")
-            .and_then(Value::as_array)
-            .expect("--resource must be an array of reads or a mapping with key 'reads'"),
-        _ => panic!("--resource must be an array of reads or a mapping with key 'reads'"),
+        Value::Object(map) => map.get("reads").and_then(Value::as_array).ok_or(message)?,
+        _ => return Err(message.into()),
     };
     let mut out: Vec<Read> = Vec::new();
     for item in arr {
-        let ri: ReadInput = serde_json::from_value(item.clone()).expect("Invalid read object");
+        let ri: ReadInput = serde_json::from_value(item.clone())
+            .map_err(|err| format!("Invalid read object: {err}"))?;
         if let Some(r) = ri.to_read(modality) {
             out.push(r);
         }
     }
-    out
+    Ok(out)
 }
 
 fn load_regions_from_value(val: &Value) -> Vec<Region> {
@@ -393,10 +402,18 @@ mod tests {
     }
 
     #[test]
+    fn reject_invalid_offset_before_inserting_reads() {
+        let val = serde_json::json!([{"read_id":"R1"}, {"read_id":"R2", "offset":-1}]);
+        assert!(load_reads_from_value(&val, "rna")
+            .unwrap_err()
+            .contains("offset"));
+    }
+
+    #[test]
     fn test_parse_resource_reads_json() {
         let json = r#"[{"read_id":"r1","name":"Read 1","min_len":50,"max_len":50,"strand":"pos"}]"#;
         let val = parse_resource(json);
-        let reads = load_reads_from_value(&val, "rna");
+        let reads = load_reads_from_value(&val, "rna").unwrap();
         assert_eq!(reads.len(), 1);
         assert_eq!(reads[0].read_id, "r1");
         assert_eq!(reads[0].name, "Read 1");
@@ -407,7 +424,7 @@ mod tests {
     fn test_parse_resource_reads_mapping() {
         let json = r#"{"reads":[{"read_id":"r1","name":"Read 1","min_len":50,"max_len":50,"strand":"pos"}]}"#;
         let val = parse_resource(json);
-        let reads = load_reads_from_value(&val, "rna");
+        let reads = load_reads_from_value(&val, "rna").unwrap();
         assert_eq!(reads.len(), 1);
         assert_eq!(reads[0].read_id, "r1");
         assert_eq!(reads[0].modality, "rna");
