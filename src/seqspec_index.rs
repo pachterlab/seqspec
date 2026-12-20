@@ -225,7 +225,7 @@ pub fn try_format_index(
         "kb" | "kb-single" => format_kallisto_bus(index, tool == "kb-single"),
         "relative" => format_relative(index)?,
         "seqkit" => format_seqkit_subseq(index, subregion_type)?,
-        "simpleaf" => format_simpleaf(index),
+        "simpleaf" => format_simpleaf(index)?,
         "starsolo" => format_starsolo(index)?,
         "splitcode" => format_splitcode(index)?,
         "tab" => format_tab(index),
@@ -582,24 +582,43 @@ fn format_starsolo(indices: &[Coordinate]) -> Result<String, FormatError> {
         ))
     }
 }
-fn format_simpleaf(indices: &[Coordinate]) -> String {
-    let mut xl: Vec<String> = Vec::new();
+fn format_simpleaf(indices: &[Coordinate]) -> Result<String, FormatError> {
+    let mut out = String::new();
     for (idx, coord) in indices.iter().enumerate() {
-        let mut x = format!("{}{{", idx + 1);
-        for cut in &coord.rcv {
-            let len = cut.stop - cut.start;
-            if cut.region.region_type.is_cell_or_nucleus_barcode() {
-                x.push_str(&format!("b[{}]", len));
-            } else if cut.region.region_type.is_molecule_barcode() {
-                x.push_str(&format!("u[{}]", len));
-            } else if cut.region.region_type.is_transcript() {
-                x.push_str(&format!("r[{}]", len));
+        out.push_str(&format!("{}{{", idx + 1));
+        let mut cuts = coord.rcv.iter().collect::<Vec<_>>();
+        cuts.sort_by_key(|cut| cut.start);
+        let mut cursor = 0;
+        for cut in cuts {
+            if cut.start == cut.stop {
+                continue;
             }
+            let role = &cut.region.region_type;
+            let op = if role.is_cell_or_nucleus_barcode() {
+                'b'
+            } else if role.is_molecule_barcode() {
+                'u'
+            } else if role.is_transcript() {
+                'r'
+            } else {
+                continue;
+            };
+            if cut.start < cursor || cut.stop < cut.start {
+                return Err(FormatError::Unsupported(format!(
+                    "simpleaf requires nonnegative, non-overlapping intervals for {}",
+                    coord.query_id
+                )));
+            }
+            // A technical interval may be absent from a filtered selection.
+            if cut.start > cursor {
+                out.push_str(&format!("x[{}]", cut.start - cursor));
+            }
+            out.push_str(&format!("{op}[{}]", cut.stop - cut.start));
+            cursor = cut.stop;
         }
-        x.push_str("x:}");
-        xl.push(x);
+        out.push_str("x:}");
     }
-    xl.join("")
+    Ok(out)
 }
 fn format_zumis(indices: &[Coordinate]) -> String {
     let mut xl: Vec<String> = Vec::new();
@@ -936,6 +955,42 @@ mod tests {
         let indices = rna_indices();
         let result = format_index(&indices, "simpleaf", &None);
         assert_eq!(result, "1{b[16]u[12]x:}2{r[102]x:}");
+    }
+
+    #[test]
+    fn simpleaf_skips_unselected_bases_in_read_coordinates() {
+        let mut indices = rna_indices();
+        // R1 has an internal gap; R2 retains the TAP-seq inner primer.
+        indices[0].rcv[1].start = 22;
+        indices[0].rcv[1].stop = 34;
+        let r2 = &mut indices[1];
+        let mut primer = r2.rcv[0].region.clone();
+        primer.region_type = RegionTypeValue::from("RGN:technical:primer");
+        r2.rcv[0].start = 21;
+        r2.rcv[0].stop = 58;
+        r2.rcv.insert(0, RegionCoordinate::new(primer, 0, 21));
+        let expected = "1{b[16]x[6]u[12]x:}2{x[21]r[37]x:}";
+        assert_eq!(
+            try_format_index(&indices, "simpleaf", None).unwrap(),
+            expected
+        );
+
+        // Removing the primer from the selection must not move the transcript.
+        indices[1].rcv.remove(0);
+        assert_eq!(
+            try_format_index(&indices, "simpleaf", None).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn simpleaf_rejects_overlapping_extractions() {
+        let mut indices = rna_indices();
+        indices[0].rcv[1].start = 15;
+        assert!(matches!(
+            try_format_index(&indices, "simpleaf", None),
+            Err(FormatError::Unsupported(_))
+        ));
     }
 
     #[test]

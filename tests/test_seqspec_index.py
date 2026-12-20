@@ -13,6 +13,25 @@ from seqspec.seqspec_index import (
 from seqspec.utils import load_spec
 
 
+@pytest.mark.parametrize("primer_width", [20, 21])
+def test_simpleaf_keeps_tapseq_transcript_start(dogmaseq_dig_spec, primer_width):
+    indices = seqspec_index(dogmaseq_dig_spec, "rna", ["rna_R1", "rna_R2"], "read")
+    transcript = indices[1].rcv[0]
+    transcript.start = primer_width
+    transcript.stop = 58
+    primer = transcript.model_copy(
+        update={
+            "region_type": ["RGN:technical:primer"],
+            "start": 0,
+            "stop": primer_width,
+        }
+    )
+    indices[1].rcv.insert(0, primer)
+    assert format_index(indices, "simpleaf") == (
+        f"1{{b[16]u[12]x:}}2{{x[{primer_width}]r[{58 - primer_width}]x:}}"
+    )
+
+
 def test_seqspec_index(dogmaseq_dig_spec: Assay):
     # Test get_index_by_read_ids
     indices = seqspec_index(
