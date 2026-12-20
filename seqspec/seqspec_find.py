@@ -9,11 +9,12 @@ from argparse import SUPPRESS, ArgumentParser, Namespace, RawTextHelpFormatter
 from pathlib import Path
 from typing import List, Optional, Union
 
+from seqspec import _native
 from seqspec.Assay import Assay
 from seqspec.File import File
 from seqspec.Read import Read
 from seqspec.Region import Region
-from seqspec.seqspec_file import list_all_files
+from seqspec.seqspec_file import list_all_files as list_all_files  # Legacy re-export
 from seqspec.utils import (
     is_remote_source,
     load_spec,
@@ -115,24 +116,30 @@ def seqspec_find(
         List of found objects matching the search criteria:
         - List[Read] for "read" selector
         - List[Region] for "region" and "region-type" selectors
-        - List[File] for "file" selector
+        - Matching read files and region onlists for the "file" selector
         - Empty list for unknown selectors
     """
 
-    FIND = {
-        "region-type": find_by_region_type,
-        "region": find_by_region_id,
-        "read": find_by_read_id,
-        "file": find_by_file_id,
-    }
-
-    if selector not in FIND:
+    selectors = ("region-type", "region", "read", "file")
+    if selector not in selectors:
         warnings.warn(
-            f"Unknown selector '{selector}'. Valid selectors are: {', '.join(FIND.keys())}"
+            f"Unknown selector '{selector}'. Valid selectors are: {', '.join(selectors)}"
         )
         return []
+    if id is None:
+        return []
 
-    return FIND[selector](spec, modality, id)
+    core = _native.require("find", "find_paths")
+    fields = {"modalities"}
+    if selector in ("read", "file"):
+        fields.add("sequence_spec")
+    if selector != "read":
+        fields.add("library_spec")
+    paths = core.find_paths(
+        spec.model_dump_json(include=fields), selector, modality, id
+    )
+
+    return [_native.resolve(spec, kind, path) for kind, path in paths]
 
 
 def run_find(parser: ArgumentParser, args: Namespace) -> None:
@@ -147,79 +154,20 @@ def run_find(parser: ArgumentParser, args: Namespace) -> None:
 
 
 def find_by_read_id(spec: Assay, modality: str, id: Optional[str]) -> List[Read]:
-    """Find reads by their ID.
-
-    Args:
-        spec: The seqspec specification.
-        modality: The modality to search in.
-        id: The read ID to search for.
-
-    Returns:
-        A list of Read objects matching the ID.
-    """
-    rds = []
-    if id is None:
-        return rds
-    reads = spec.get_seqspec(modality)
-    for r in reads:
-        if r.read_id == id:
-            rds.append(r)
-    return rds
+    """Find reads by their ID."""
+    return seqspec_find(spec, "read", modality, id)
 
 
 def find_by_file_id(spec: Assay, modality: str, id: Optional[str]) -> List[File]:
-    """Find files by their ID.
-
-    Args:
-        spec: The seqspec specification.
-        modality: The modality to search in.
-        id: The file ID to search for.
-
-    Returns:
-        A list of File objects matching the ID.
-    """
-    files = []
-    if id is None:
-        return files
-    lf = list_all_files(spec, modality)
-    for k, v in lf.items():
-        for f in v:
-            if f.file_id == id:
-                files.append(f)
-    return files
+    """Find read files and region onlists by file ID."""
+    return seqspec_find(spec, "file", modality, id)
 
 
 def find_by_region_id(spec: Assay, modality: str, id: Optional[str]) -> List[Region]:
-    """Find regions by their ID.
-
-    Args:
-        spec: The seqspec specification.
-        modality: The modality to search in.
-        id: The region ID to search for.
-
-    Returns:
-        A list of Region objects matching the ID.
-    """
-    if id is None:
-        return []
-    m = spec.get_libspec(modality)
-    regions = m.get_region_by_id(id)
-    return regions
+    """Find regions by their ID."""
+    return seqspec_find(spec, "region", modality, id)
 
 
 def find_by_region_type(spec: Assay, modality: str, id: Optional[str]) -> List[Region]:
-    """Find regions by their type.
-
-    Args:
-        spec: The seqspec specification.
-        modality: The modality to search in.
-        id: The region type to search for.
-
-    Returns:
-        A list of Region objects matching the type.
-    """
-    if id is None:
-        return []
-    m = spec.get_libspec(modality)
-    regions = m.get_region_by_region_type(id)
-    return regions
+    """Find regions by their type."""
+    return seqspec_find(spec, "region-type", modality, id)

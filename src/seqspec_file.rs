@@ -2,11 +2,12 @@ use crate::auth::RemoteAccess;
 use crate::models::assay::Assay;
 use crate::models::file::File;
 use crate::models::onlist::Onlist;
-use crate::utils;
+use crate::utils::{self, full_path};
 use clap::Args;
+use indexmap::IndexMap;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Args)]
@@ -83,33 +84,30 @@ pub fn run_file(args: &FileArgs) {
         eprintln!("{}", err);
         std::process::exit(1);
     });
-    let spec_base = utils::spec_base_from_source(&args.yaml);
+    let files = ordered_files(&spec, &args.modality, &args.selector, args.ids.as_deref())
+        .unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(1);
+        });
+    if files.is_empty() {
+        return;
+    }
 
-    let ids = args.ids.clone();
-    let files = seqspec_file(&spec, &args.modality, ids.as_ref(), &args.selector);
-
-    if !files.is_empty() {
-        let result = match args.format.as_str() {
-            "list" => {
-                format_list_files_metadata(&files, &args.key, spec_base.as_deref(), args.fullpath)
-            }
-            "paired" | "interleaved" | "index" => format_list_files(
-                &files,
-                &args.format,
-                Some(&args.key),
-                spec_base.as_deref(),
-                args.fullpath,
-            ),
-            "json" => format_json_files(&files, &args.key, spec_base.as_deref(), args.fullpath),
-            _ => String::new(),
-        };
-
-        if let Some(output) = &args.output {
-            let mut file = fs::File::create(output).unwrap();
-            writeln!(file, "{}", result).unwrap();
-        } else {
-            println!("{}", result);
+    // Resolve the specification, not its files: local URLs need not exist.
+    let source = utils::local_source_path(&args.yaml).and_then(|p| p.canonicalize().ok());
+    let base = source.as_deref().and_then(Path::parent);
+    let result =
+        format_files(&files, &args.format, &args.key, base, args.fullpath).unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(1);
+        });
+    if let Some(output) = &args.output {
+        if let Err(err) = fs::write(output, result) {
+            eprintln!("{}: {err}", output.display());
+            std::process::exit(1);
         }
+    } else {
+        println!("{result}");
     }
 }
 
@@ -118,7 +116,11 @@ fn validate_file_args(args: &FileArgs, remote_access: &RemoteAccess) {
         eprintln!("{}", err);
         std::process::exit(1);
     }
-    if ["filesize", "filetype", "urltype", "md5"].contains(&args.key.as_str())
+    if args.selector == "region-type" && args.ids.as_ref().is_none_or(Vec::is_empty) {
+        eprintln!("Selector 'region-type' requires --ids");
+        std::process::exit(1);
+    }
+    if !["file_id", "filename", "url"].contains(&args.key.as_str())
         && ["paired", "interleaved", "index"].contains(&args.format.as_str())
     {
         eprintln!(
@@ -135,361 +137,245 @@ pub fn seqspec_file(
     ids: Option<&Vec<String>>,
     selector: &str,
 ) -> HashMap<String, Vec<File>> {
-    let list_files = |sel: &str| -> HashMap<String, Vec<File>> {
-        match sel {
-            "read" => list_read_files(spec, modality),
-            "region" => list_region_files(spec, modality),
-            "file" => list_all_files(spec, modality),
-            _ => HashMap::new(),
-        }
-    };
-
-    let list_files_by_id = |sel: &str, ids: &[String]| -> HashMap<String, Vec<File>> {
-        match sel {
-            "read" => list_files_by_read_id(spec, modality, ids),
-            "file" => list_files_by_file_id(spec, modality, ids),
-            "region" => list_files_by_region_id(spec, modality, ids),
-            "region-type" => list_files_by_region_type(spec, modality, ids),
-            _ => HashMap::new(),
-        }
-    };
-
-    match ids {
-        None => list_files(selector),
-        Some(v) if v.is_empty() => list_files(selector),
-        Some(v) => list_files_by_id(selector, v),
-    }
+    let ids = ids.filter(|ids| !ids.is_empty()).map(Vec::as_slice);
+    ordered_files(spec, modality, selector, ids)
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
 }
 
-fn list_read_files(spec: &Assay, modality: &str) -> HashMap<String, Vec<File>> {
-    let mut files: HashMap<String, Vec<File>> = HashMap::new();
-    for rd in spec.get_seqspec(modality) {
-        if !rd.files.is_empty() {
-            files.insert(rd.read_id, rd.files);
-        }
-    }
-    files
-}
-
-fn list_all_files(spec: &Assay, modality: &str) -> HashMap<String, Vec<File>> {
-    let mut rd = list_read_files(spec, modality);
-    let rgn = list_region_files(spec, modality);
-    rd.extend(rgn);
-    rd
-}
-
-fn list_onlist_files(spec: &Assay, modality: &str) -> HashMap<String, Vec<Onlist>> {
-    let mut files: HashMap<String, Vec<Onlist>> = HashMap::new();
-    let regions = spec.get_libspec(modality).unwrap().get_onlist_regions();
-    for r in regions {
-        if let Some(ol) = r.onlist {
-            files.entry(r.region_id).or_default().push(ol);
-        }
-    }
-    files
-}
-
-fn list_region_files(spec: &Assay, modality: &str) -> HashMap<String, Vec<File>> {
-    // convert Onlist to File-shaped map by copying fields
-    let onlists = list_onlist_files(spec, modality);
-    let mut files: HashMap<String, Vec<File>> = HashMap::new();
-    for (region_id, v) in onlists {
-        let mut out: Vec<File> = Vec::new();
-        for ol in v {
-            out.push(File {
-                file_id: ol.file_id,
-                filename: ol.filename,
-                filetype: ol.filetype,
-                filesize: ol.filesize,
-                url: ol.url,
-                urltype: ol.urltype,
-                md5: ol.md5,
-            });
-        }
-        files.insert(region_id, out);
-    }
-    files
-}
-
-fn format_list_files_metadata(
-    files: &HashMap<String, Vec<File>>,
-    k: &String,
-    _spec_base: Option<&Path>,
-    _fp: bool,
-) -> String {
-    let mut x: Vec<String> = Vec::new();
-    for row in iter_file_rows(files) {
-        if k == "all" {
-            for (key, item) in row {
-                x.push(format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    key,
-                    item.file_id,
-                    item.filename,
-                    item.filetype,
-                    item.filesize,
-                    item.url,
-                    item.urltype,
-                    item.md5
-                ));
-            }
-        } else {
-            for (key, item) in row {
-                let attr = match k.as_str() {
-                    "url" => item.url.clone(),
-                    "file_id" => item.file_id.clone(),
-                    "filename" => item.filename.clone(),
-                    "filetype" => item.filetype.clone(),
-                    "filesize" => item.filesize.to_string(),
-                    "urltype" => item.urltype.clone(),
-                    "md5" => item.md5.clone(),
-                    _ => String::new(),
-                };
-                x.push(format!("{}\t{}\t{}", key, item.file_id, attr));
-            }
-        }
-    }
-    x.join("\n")
-}
-
-fn format_json_files(
-    files: &HashMap<String, Vec<File>>,
-    k: &String,
-    spec_base: Option<&Path>,
-    fp: bool,
-) -> String {
-    use serde_json::json;
-    let mut x: Vec<serde_json::Value> = Vec::new();
-    for row in iter_file_rows(files) {
-        for (_key, item) in row {
-            if k == "all" {
-                let mut d = serde_json::to_value(item).unwrap();
-                if item.urltype == "local" && fp {
-                    if let Some(obj) = d.as_object_mut() {
-                        obj.insert("url".to_string(), json!(full_path(spec_base, &item.url)));
-                    }
-                }
-                x.push(d);
-            } else {
-                let mut attr = match k.as_str() {
-                    "url" => maybe_full(&item.url, &item.urltype, spec_base, fp),
-                    _ => String::new(),
-                };
-                if k != "url" {
-                    attr = match k.as_str() {
-                        "file_id" => item.file_id.clone(),
-                        "filename" => item.filename.clone(),
-                        "filetype" => item.filetype.clone(),
-                        "filesize" => item.filesize.to_string(),
-                        "urltype" => item.urltype.clone(),
-                        "md5" => item.md5.clone(),
-                        _ => String::new(),
-                    };
-                }
-                x.push(json!({ "file_id": item.file_id, k: attr }));
-            }
-        }
-    }
-    serde_json::to_string_pretty(&x).unwrap()
-}
-
-fn format_list_files(
-    files: &HashMap<String, Vec<File>>,
-    fmt: &String,
-    k: Option<&String>,
-    spec_base: Option<&Path>,
-    fp: bool,
-) -> String {
-    let mut out: Vec<String> = Vec::new();
-    if fmt == "paired" {
-        for row in iter_file_rows(files) {
-            let mut t: Vec<String> = Vec::new();
-            for (_key, i) in row {
-                let val = if let Some(key) = k {
-                    let mut attr = match key.as_str() {
-                        "url" => maybe_full(&i.url, &i.urltype, spec_base, fp),
-                        _ => String::new(),
-                    };
-                    if key != &"url".to_string() {
-                        attr = match key.as_str() {
-                            "file_id" => i.file_id.clone(),
-                            "filename" => i.filename.clone(),
-                            "filetype" => i.filetype.clone(),
-                            "filesize" => i.filesize.to_string(),
-                            "urltype" => i.urltype.clone(),
-                            "md5" => i.md5.clone(),
-                            _ => String::new(),
-                        };
-                    }
-                    attr
-                } else {
-                    i.filename.clone()
-                };
-                t.push(val);
-            }
-            out.push(t.join("\t"));
-        }
-    } else if fmt == "interleaved" || fmt == "list" {
-        for row in iter_file_rows(files) {
-            for (_key, i) in row {
-                let id = if let Some(key) = k {
-                    let mut attr = match key.as_str() {
-                        "url" => maybe_full(&i.url, &i.urltype, spec_base, fp),
-                        _ => String::new(),
-                    };
-                    if key != &"url".to_string() {
-                        attr = match key.as_str() {
-                            "file_id" => i.file_id.clone(),
-                            "filename" => i.filename.clone(),
-                            "filetype" => i.filetype.clone(),
-                            "filesize" => i.filesize.to_string(),
-                            "urltype" => i.urltype.clone(),
-                            "md5" => i.md5.clone(),
-                            _ => String::new(),
-                        };
-                    }
-                    attr
-                } else {
-                    i.filename.clone()
-                };
-                out.push(id);
-            }
-        }
-    } else if fmt == "index" {
-        let mut t: Vec<String> = Vec::new();
-        for row in iter_file_rows(files) {
-            for (_key, i) in row {
-                let id = if let Some(key) = k {
-                    let mut attr = match key.as_str() {
-                        "url" => maybe_full(&i.url, &i.urltype, spec_base, fp),
-                        _ => String::new(),
-                    };
-                    if key != &"url".to_string() {
-                        attr = match key.as_str() {
-                            "file_id" => i.file_id.clone(),
-                            "filename" => i.filename.clone(),
-                            "filetype" => i.filetype.clone(),
-                            "filesize" => i.filesize.to_string(),
-                            "urltype" => i.urltype.clone(),
-                            "md5" => i.md5.clone(),
-                            _ => String::new(),
-                        };
-                    }
-                    attr
-                } else {
-                    i.filename.clone()
-                };
-                t.push(id);
-            }
-        }
-        out.push(t.join(","));
-    }
-    out.join("\n")
-}
-
-fn ordered_file_columns(files: &HashMap<String, Vec<File>>) -> Vec<(&String, &Vec<File>)> {
-    let mut columns: Vec<(&String, &Vec<File>)> = files.iter().collect();
-    columns.sort_by_key(|(left, _)| *left);
-    columns
-}
-
-fn iter_file_rows(files: &HashMap<String, Vec<File>>) -> Vec<Vec<(&String, &File)>> {
-    let columns = ordered_file_columns(files);
-    let row_count = columns
-        .iter()
-        .map(|(_, items)| items.len())
-        .min()
-        .unwrap_or(0);
-    let mut rows = Vec::new();
-    for row_idx in 0..row_count {
-        let mut row = Vec::new();
-        for (key, items) in &columns {
-            row.push((*key, &items[row_idx]));
-        }
-        rows.push(row);
-    }
-    rows
-}
-
-fn list_files_by_read_id(
-    spec: &Assay,
-    modality: &str,
-    read_ids: &[String],
-) -> HashMap<String, Vec<File>> {
-    let mut files: HashMap<String, Vec<File>> = HashMap::new();
-    let ids: HashSet<String> = read_ids.iter().cloned().collect();
-    for read in spec.get_seqspec(modality) {
-        if ids.contains(&read.read_id) && !read.files.is_empty() {
-            files.entry(read.read_id).or_default().extend(read.files);
-        }
-    }
-    files
-}
-
-fn list_files_by_file_id(
+pub(crate) fn list_files_by_file_id(
     spec: &Assay,
     modality: &str,
     file_ids: &[String],
-) -> HashMap<String, Vec<File>> {
-    let mut files: HashMap<String, Vec<File>> = HashMap::new();
-    let ids: HashSet<String> = file_ids.iter().cloned().collect();
-    for read in spec.get_seqspec(modality) {
-        for file in read.files {
-            if ids.contains(&file.filename) {
-                files.entry(read.read_id.clone()).or_default().push(file);
+) -> FileColumns {
+    ordered_files(spec, modality, "file", Some(file_ids)).unwrap_or_default()
+}
+
+pub(crate) type FileColumns = IndexMap<String, Vec<File>>;
+
+fn ordered_files(
+    spec: &Assay,
+    modality: &str,
+    selector: &str,
+    ids: Option<&[String]>,
+) -> Result<FileColumns, String> {
+    Ok(grouped_files(spec, modality, selector, ids)?
+        .into_iter()
+        .map(|(id, entries)| {
+            let files = entries
+                .into_iter()
+                .map(|entry| entry.to_file(spec))
+                .collect();
+            (id.to_owned(), files)
+        })
+        .collect())
+}
+
+/// An onlist is a file for the Rust CLI, but remains an Onlist in Python.
+pub(crate) enum FileLocation {
+    Read(usize, usize),
+    Onlist(Vec<usize>),
+}
+
+impl FileLocation {
+    fn onlist<'a>(spec: &'a Assay, path: &[usize]) -> &'a Onlist {
+        spec.region_at(path)
+            .onlist
+            .as_ref()
+            .expect("path to an onlist")
+    }
+
+    pub(crate) fn id<'a>(&self, spec: &'a Assay) -> &'a str {
+        match self {
+            Self::Read(i, j) => &spec.sequence_spec[*i].files[*j].file_id,
+            Self::Onlist(path) => &Self::onlist(spec, path).file_id,
+        }
+    }
+
+    pub(crate) fn to_file(&self, spec: &Assay) -> File {
+        match self {
+            Self::Read(i, j) => spec.sequence_spec[*i].files[*j].clone(),
+            Self::Onlist(path) => Self::onlist(spec, path).clone().into(),
+        }
+    }
+}
+
+type Groups<'a> = IndexMap<&'a str, Vec<FileLocation>>;
+
+/// Without a filter, "file" includes reads and onlists. File IDs and legacy
+/// filenames, on the other hand, select read files only.
+pub(crate) fn grouped_files<'a>(
+    spec: &'a Assay,
+    modality: &str,
+    selector: &str,
+    ids: Option<&[String]>,
+) -> Result<Groups<'a>, String> {
+    let ids = ids.map(|ids| ids.iter().map(String::as_str).collect::<HashSet<_>>());
+    let mut files = Groups::new();
+    if matches!(selector, "read" | "file") {
+        let reads = spec
+            .sequence_spec
+            .iter()
+            .enumerate()
+            .filter(|(_, read)| read.modality == modality && !read.files.is_empty());
+        // A filename may only match a token that is not a file ID in this modality.
+        let mut aliases = HashSet::new();
+        if let ("file", Some(ids)) = (selector, &ids) {
+            aliases.clone_from(ids);
+            for file in reads.clone().flat_map(|(_, read)| &read.files) {
+                aliases.remove(file.file_id.as_str());
+            }
+        }
+        for (i, read) in reads {
+            let id = read.read_id.as_str();
+            let locations = (0..read.files.len()).map(|j| FileLocation::Read(i, j));
+            match &ids {
+                None => {
+                    // Unfiltered reads replace duplicate keys without moving them.
+                    files.insert(id, locations.collect());
+                }
+                Some(ids) if selector == "file" => {
+                    for (j, file) in read.files.iter().enumerate() {
+                        if ids.contains(file.file_id.as_str())
+                            || aliases.contains(file.filename.as_str())
+                        {
+                            files.entry(id).or_default().push(FileLocation::Read(i, j));
+                        }
+                    }
+                }
+                Some(ids) if ids.contains(id) => files.entry(id).or_default().extend(locations),
+                _ => {}
             }
         }
     }
-    files
-}
 
-fn list_files_by_region_id(
-    spec: &Assay,
-    modality: &str,
-    region_ids: &[String],
-) -> HashMap<String, Vec<File>> {
-    let files = list_region_files(spec, modality);
-    let ids: HashSet<String> = region_ids.iter().cloned().collect();
-    let mut new_files: HashMap<String, Vec<File>> = HashMap::new();
-    for (region_id, region_files) in files {
-        if ids.contains(&region_id) {
-            new_files.entry(region_id).or_default().extend(region_files);
-        }
+    if selector == "region"
+        || (selector == "region-type" && ids.is_some())
+        || (selector == "file" && ids.is_none())
+    {
+        let root = spec.library_index(modality)?;
+        let mut onlists = Groups::new();
+        let mut type_matches = HashMap::new();
+        spec.library_spec[root].visit(&mut vec![root], &mut |region, path| {
+            let id = region.region_id.as_str();
+            let selected = match &ids {
+                None => true,
+                // Match the first region with this ID, even if only a later copy has an onlist.
+                Some(ids) if selector == "region-type" => *type_matches
+                    .entry(id)
+                    .or_insert_with(|| ids.iter().any(|query| region.region_type.matches(query))),
+                Some(ids) => ids.contains(id),
+            };
+            if selected && region.onlist.is_some() {
+                onlists
+                    .entry(id)
+                    .or_default()
+                    .push(FileLocation::Onlist(path.to_vec()));
+            }
+        });
+        // Repeated onlists accumulate; their group replaces a read with the same ID.
+        files.extend(onlists);
     }
-    new_files
+    Ok(files)
 }
 
-fn list_files_by_region_type(
-    spec: &Assay,
-    modality: &str,
-    region_types: &[String],
-) -> HashMap<String, Vec<File>> {
-    let files = list_region_files(spec, modality);
-    let ids: HashSet<String> = region_types.iter().cloned().collect();
-    let mut new_files: HashMap<String, Vec<File>> = HashMap::new();
-    for (region_id, region_files) in files {
-        let m = spec.get_libspec(modality).unwrap();
-        let regions = m.get_region_by_id(&region_id);
-        let r = regions.first().unwrap().clone();
-        if ids.iter().any(|id| r.region_type.matches(id)) {
-            new_files.entry(region_id).or_default().extend(region_files);
-        }
+const FILE_KEYS: [&str; 7] = [
+    "file_id", "filename", "filetype", "filesize", "url", "urltype", "md5",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FormatError {
+    #[error("Paired file columns must have the same number of files. Use list or json to inspect all entries.")]
+    UnequalColumns,
+    #[error("Unknown file key: {0}")]
+    UnknownKey(String),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+}
+
+fn file_value(file: &File, key: &str, base: Option<&Path>) -> Result<Value, FormatError> {
+    let value = match key {
+        "file_id" => &file.file_id,
+        "filename" => &file.filename,
+        "filetype" => &file.filetype,
+        "filesize" => return Ok(Value::from(file.filesize)),
+        "url" if file.urltype == "local" => return Ok(Value::String(full_path(base, &file.url))),
+        "url" => &file.url,
+        "urltype" => &file.urltype,
+        "md5" => &file.md5,
+        _ => return Err(FormatError::UnknownKey(key.to_owned())),
+    };
+    Ok(Value::String(value.clone()))
+}
+
+fn text_value(value: Value) -> String {
+    match value {
+        Value::String(s) => s,
+        n => n.to_string(),
     }
-    new_files
 }
 
-fn maybe_full(url: &String, urltype: &String, spec_base: Option<&Path>, fp: bool) -> String {
-    if urltype == "local" && fp {
-        full_path(spec_base, url)
+pub(crate) fn format_files(
+    files: &FileColumns,
+    fmt: &str,
+    key: &str,
+    spec_base: Option<&Path>,
+    fullpath: bool,
+) -> Result<String, FormatError> {
+    let min = files.values().map(Vec::len).min().unwrap_or(0);
+    let max = files.values().map(Vec::len).max().unwrap_or(0);
+    if matches!(fmt, "paired" | "interleaved" | "index") && min != max {
+        return Err(FormatError::UnequalColumns);
+    }
+    // The public format_list_files(..., "list") zips columns to the shortest
+    // one. CLI "list" and "json" are metadata formats and keep every file.
+    let lanes = if fmt == "plain-list" { min } else { max };
+    let base = if fullpath && fmt != "list" {
+        spec_base
     } else {
-        url.clone()
+        None
+    };
+    let mut lines = Vec::new();
+    let mut records = Vec::new();
+    for lane in 0..lanes {
+        let mut row = Vec::new();
+        for (id, column) in files {
+            let Some(file) = column.get(lane) else {
+                continue;
+            };
+            match fmt {
+                "json" | "list" => {
+                    let keys = if key == "all" {
+                        &FILE_KEYS[..]
+                    } else {
+                        &["file_id", key][..]
+                    };
+                    let fields = keys.iter().map(|&k| Ok((k, file_value(file, k, base)?)));
+                    if fmt == "json" {
+                        records.push(fields.collect::<Result<IndexMap<_, _>, FormatError>>()?);
+                    } else {
+                        let mut cells = vec![id.clone()];
+                        for pair in fields {
+                            cells.push(text_value(pair?.1));
+                        }
+                        lines.push(cells.join("\t"));
+                    }
+                }
+                _ => row.push(text_value(file_value(file, key, base)?)),
+            }
+        }
+        match fmt {
+            "paired" => lines.push(row.join("\t")),
+            "interleaved" | "plain-list" | "index" => lines.extend(row),
+            _ => {}
+        }
     }
-}
-
-fn full_path(spec_base: Option<&Path>, url: &String) -> String {
-    spec_base
-        .map(|base| base.join(url).to_string_lossy().to_string())
-        .unwrap_or_else(|| url.clone())
+    match fmt {
+        "json" => Ok(utils::pretty_json(&records)?),
+        "index" => Ok(lines.join(",")),
+        _ => Ok(lines.join("\n")),
+    }
 }
 
 #[cfg(test)]
@@ -548,27 +434,44 @@ mod tests {
         let url = "barcodes.txt".to_string();
         let result = full_path(spec_fn.parent(), &url);
         assert_eq!(result, "/data/specs/barcodes.txt");
+        assert_eq!(full_path(spec_fn.parent(), ""), "/data/specs");
+        #[cfg(unix)]
+        assert_eq!(full_path(spec_fn.parent(), "//host///file"), "//host/file");
     }
 
     #[test]
-    fn test_maybe_full_local() {
-        let spec_fn = PathBuf::from("/data/specs/spec.yaml");
-        let url = "file.txt".to_string();
-        let result = maybe_full(&url, &"local".to_string(), spec_fn.parent(), true);
-        assert_eq!(result, "/data/specs/file.txt");
+    fn test_metadata_uses_region_order_and_numeric_sizes() {
+        let mut spec = load_spec(Path::new("tests/fixtures/onlist_read_clip/spec.yaml"));
+        spec.library_spec[0].regions.reverse();
+        let columns = ordered_files(&spec, "rna", "region", None).unwrap();
+        assert_eq!(
+            format_files(&columns, "list", "file_id", None, false).unwrap(),
+            "barcode_b\tbarcode_b.txt\tbarcode_b.txt\nbarcode_a\tbarcode_a.txt\tbarcode_a.txt"
+        );
+        let json = format_files(&columns, "json", "filesize", None, false).unwrap();
+        let values: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(values[0]["file_id"], "barcode_b.txt");
+        assert_eq!(values[0]["filesize"], 0);
     }
 
     #[test]
-    fn test_maybe_full_remote() {
-        let spec_fn = PathBuf::from("/data/specs/spec.yaml");
-        let url = "http://example.com/file.txt".to_string();
-        let result = maybe_full(&url, &"http".to_string(), spec_fn.parent(), true);
-        assert_eq!(result, "http://example.com/file.txt");
+    fn test_resolve_local_only() {
+        let mut file = dogma_spec().get_seqspec("rna")[0].files[0].clone();
+        let base = Some(Path::new("/data/specs"));
+        file.urltype = "local".into();
+        file.url = "./reads//file.txt".into();
+        assert_eq!(
+            file_value(&file, "url", base).unwrap(),
+            "/data/specs/reads/file.txt"
+        );
+        file.urltype = "http".into();
+        file.url = "http://example.com/file.txt".into();
+        assert_eq!(file_value(&file, "url", base).unwrap(), file.url);
     }
 
     #[test]
     fn test_format_list_files_paired_uses_row_major_order() {
-        let mut files = HashMap::new();
+        let mut files = FileColumns::new();
         files.insert(
             "rna_R1".to_string(),
             vec![
@@ -616,13 +519,8 @@ mod tests {
             ],
         );
 
-        let rendered = format_list_files(
-            &files,
-            &"paired".to_string(),
-            Some(&"filename".to_string()),
-            Some(Path::new(".")),
-            false,
-        );
+        let rendered =
+            format_files(&files, "paired", "filename", Some(Path::new(".")), false).unwrap();
         assert_eq!(
             rendered,
             "r1_a.fastq.gz\tr2_a.fastq.gz\nr1_b.fastq.gz\tr2_b.fastq.gz"
@@ -631,7 +529,7 @@ mod tests {
 
     #[test]
     fn test_format_list_files_metadata_keeps_raw_local_url() {
-        let mut files = HashMap::new();
+        let mut files = FileColumns::new();
         files.insert(
             "rna_R1".to_string(),
             vec![File::new(
@@ -645,8 +543,7 @@ mod tests {
             )],
         );
 
-        let rendered =
-            format_list_files_metadata(&files, &"url".to_string(), Some(Path::new("/tmp")), true);
+        let rendered = format_files(&files, "list", "url", Some(Path::new("/tmp")), true).unwrap();
         assert_eq!(rendered, "rna_R1\tr1\trelative/r1.fastq.gz");
     }
 }

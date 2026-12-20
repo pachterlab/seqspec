@@ -1,12 +1,11 @@
 use crate::auth::RemoteAccess;
 use crate::models::assay::Assay;
-use crate::models::file::File as ReadFile;
 use crate::models::read::Read;
 use crate::models::region::Region;
 use crate::utils;
 use clap::Args;
+use std::fmt::Display;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Debug, Args)]
@@ -41,10 +40,15 @@ pub fn run_methods(args: &MethodsArgs) {
         std::process::exit(1);
     });
 
-    let text = seqspec_methods(&spec, &args.modality);
+    let text = try_seqspec_methods(&spec, &args.modality).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
     if let Some(out) = &args.output {
-        let mut f = fs::File::create(out).unwrap();
-        write!(f, "{}", text).unwrap();
+        if let Err(err) = fs::write(out, text) {
+            eprintln!("{}: {err}", out.display());
+            std::process::exit(1);
+        }
     } else {
         println!("{}", text);
     }
@@ -64,73 +68,63 @@ fn validate_methods_args(args: &MethodsArgs, remote_access: &RemoteAccess) {
 }
 
 pub fn seqspec_methods(spec: &Assay, modality: &str) -> String {
+    try_seqspec_methods(spec, modality).expect("modality not found")
+}
+
+pub fn try_seqspec_methods(spec: &Assay, modality: &str) -> Result<String, String> {
     let mut m = format!(
         "Methods\nThe {} portion of the {} assay was generated on {}.\n    ",
         modality, spec.name, spec.date
     );
-    m.push_str(&format_library_spec(spec, modality));
-    m
+    m.push_str(&format_library_spec(spec, modality)?);
+    Ok(m)
 }
 
-fn format_library_spec(spec: &Assay, modality: &str) -> String {
-    let leaves = spec
-        .get_libspec(modality)
-        .expect("modality not found")
-        .get_leaves();
+pub(crate) fn format_library_spec(spec: &Assay, modality: &str) -> Result<String, String> {
+    let root = &spec.library_spec[spec.library_index(modality)?];
+    // Python uses the last matching entry when a modality is listed twice.
+    let lib_prot = spec
+        .library_protocol
+        .iter()
+        .flatten()
+        .rfind(|p| p.modality == modality)
+        .map_or("None", |p| p.protocol_id.as_str());
+    let lib_kit = spec
+        .library_kit
+        .iter()
+        .flatten()
+        .rfind(|k| k.modality == modality)
+        .map_or("None", |k| k.kit_id.as_str());
+    let seq_prot = spec
+        .sequence_protocol
+        .iter()
+        .flatten()
+        .rfind(|p| p.modality == modality)
+        .map_or("None", |p| p.protocol_id.as_str());
+    let seq_kit = spec
+        .sequence_kit
+        .iter()
+        .flatten()
+        .rfind(|k| k.modality == modality)
+        .map_or("None", |k| k.kit_id.as_str());
 
-    let lib_prot: Option<String> = match &spec.library_protocol {
-        Some(v) => v
-            .iter()
-            .find(|p| p.modality == modality)
-            .map(|p| p.protocol_id.clone()),
-        None => None,
-    };
-    let lib_kit: Option<String> = match &spec.library_kit {
-        Some(v) => v
-            .iter()
-            .find(|k| k.modality == modality)
-            .map(|k| k.kit_id.clone()),
-        None => None,
-    };
-    let seq_prot: Option<String> = match &spec.sequence_protocol {
-        Some(v) => v
-            .iter()
-            .find(|p| p.modality == modality)
-            .map(|p| p.protocol_id.clone()),
-        None => None,
-    };
-    let seq_kit: Option<String> = match &spec.sequence_kit {
-        Some(v) => v
-            .iter()
-            .find(|k| k.modality == modality)
-            .map(|k| k.kit_id.clone()),
-        None => None,
-    };
-
-    let mut s = String::new();
-    s.push_str("\nLibary structure\n\n");
-    s.push_str(&format!(
-        "The library was generated using the {} library protocol and {} library kit. The library contains the following elements:\n\n",
-        lib_prot.unwrap_or_else(|| "None".to_string()),
-        lib_kit.unwrap_or_else(|| "None".to_string())
-    ));
-    for (idx, r) in leaves.iter().enumerate() {
-        s.push_str(&format_region(r, (idx + 1) as i32));
+    // Keep the historical heading and whitespace of Python's methods output.
+    let mut s = format!(
+        "\nLibary structure\n\nThe library was generated using the {lib_prot} library protocol and {lib_kit} library kit. The library contains the following elements:\n\n"
+    );
+    for (idx, r) in root.get_leaves().iter().enumerate() {
+        s.push_str(&format_region(r, idx + 1));
     }
-    s.push_str("\nSequence structure\n\n");
     s.push_str(&format!(
-        "The library was sequenced on a {} using the {} sequencing kit. The library was sequenced using the following configuration:\n\n",
-        seq_prot.unwrap_or_else(|| "None".to_string()),
-        seq_kit.unwrap_or_else(|| "None".to_string())
+        "\n\nSequence structure\n\nThe library was sequenced on a {seq_prot} using the {seq_kit} sequencing kit. The library was sequenced using the following configuration:\n\n"
     ));
-    let reads = spec.get_seqspec(modality);
-    for (idx, r) in reads.iter().enumerate() {
-        s.push_str(&format_read(r, (idx + 1) as i32));
+    for (idx, r) in spec.get_seqspec(modality).iter().enumerate() {
+        s.push_str(&format_read(r, idx + 1));
     }
-    s
+    Ok(s)
 }
 
-fn format_region(region: &Region, idx: i32) -> String {
+pub(crate) fn format_region(region: &Region, idx: impl Display) -> String {
     let mut s = format!(
         "{}. {}: {}-{}bp {} sequence ({})",
         idx, region.name, region.min_len, region.max_len, region.sequence_type, region.sequence
@@ -143,7 +137,7 @@ fn format_region(region: &Region, idx: i32) -> String {
     s
 }
 
-fn format_read(read: &Read, idx: i32) -> String {
+pub(crate) fn format_read(read: &Read, idx: impl Display) -> String {
     let strand = if read.strand == "pos" {
         "positive"
     } else {
@@ -153,16 +147,15 @@ fn format_read(read: &Read, idx: i32) -> String {
         "- {}: {} cycles on the {} strand using the {} primer. The following files contain the sequences in Read {}:\n",
         read.name, read.max_len, strand, read.primer_id, idx
     );
-    if !read.files.is_empty() {
-        for (i, f) in read.files.iter().enumerate() {
-            s.push_str(&format_read_file(f, (i + 1) as i32));
-        }
+    for (i, f) in read.files.iter().enumerate() {
+        s.push_str("  ");
+        s.push_str(&format_read_file(&f.filename, i + 1));
     }
     s
 }
 
-fn format_read_file(file: &ReadFile, idx: i32) -> String {
-    format!("- File {}: {}\n", idx, file.filename)
+pub(crate) fn format_read_file(filename: &str, idx: impl Display) -> String {
+    format!("- File {idx}: {filename}\n")
 }
 
 #[cfg(test)]
@@ -186,6 +179,26 @@ mod tests {
         assert!(text.contains("Cell Barcode"));
         assert!(text.contains("umi"));
         assert!(text.contains("cdna"));
+    }
+
+    #[test]
+    fn methods_uses_last_matching_metadata() {
+        let mut spec = dogma_spec();
+        let protocols = spec.library_protocol.as_mut().unwrap();
+        let mut replacement = protocols
+            .iter()
+            .find(|p| p.modality == "rna")
+            .unwrap()
+            .clone();
+        replacement.protocol_id = "last RNA entry".into();
+        protocols.push(replacement.clone());
+        replacement.modality = "protein".into();
+        replacement.protocol_id = "different modality".into();
+        protocols.push(replacement);
+        spec.library_kit = None;
+        let text = try_seqspec_methods(&spec, "rna").unwrap();
+        assert!(text.contains("the last RNA entry library protocol and None library kit"));
+        assert!(!text.contains("different modality"));
     }
 
     #[test]
@@ -252,16 +265,7 @@ mod tests {
 
     #[test]
     fn test_format_read_file() {
-        let f = ReadFile::new(
-            "f1".into(),
-            "reads_R1.fastq.gz".into(),
-            "fastq".into(),
-            1024,
-            "reads_R1.fastq.gz".into(),
-            "local".into(),
-            "".into(),
-        );
-        let s = format_read_file(&f, 1);
+        let s = format_read_file("reads_R1.fastq.gz", 1);
         assert_eq!(s, "- File 1: reads_R1.fastq.gz\n");
     }
 
@@ -278,7 +282,7 @@ mod tests {
     #[test]
     fn test_format_library_spec_sections() {
         let spec = dogma_spec();
-        let text = format_library_spec(&spec, "rna");
+        let text = format_library_spec(&spec, "rna").unwrap();
         assert!(text.contains("Libary structure"));
         assert!(text.contains("Sequence structure"));
         assert!(text.contains("library protocol"));

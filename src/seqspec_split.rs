@@ -1,8 +1,9 @@
-use crate::models::assay::Assay;
+use crate::models::assay::{library_position, Assay};
+use crate::seqspec_format::{apply_input_defaults, formatted_yaml};
 use crate::utils;
+use anyhow::Context;
 use clap::Args;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Debug, Args)]
@@ -22,7 +23,7 @@ pub struct SplitArgs {
 
 fn validate_split_args(args: &SplitArgs) {
     if !args.yaml.exists() {
-        eprintln!("Please use `seqspec split -h` for help.");
+        eprintln!("Input file does not exist: {}", args.yaml.display());
         std::process::exit(1);
     }
     if args.output.exists() && args.output.is_file() {
@@ -33,8 +34,16 @@ fn validate_split_args(args: &SplitArgs) {
 
 pub fn run_split(args: &SplitArgs) {
     validate_split_args(args);
-    let spec = utils::load_spec(&args.yaml);
-    let specs = seqspec_split(&spec);
+    if let Err(err) = write_splits(args) {
+        eprintln!("{err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn write_splits(args: &SplitArgs) -> anyhow::Result<()> {
+    let mut spec = utils::load_spec_path(&args.yaml)?;
+    apply_input_defaults(&mut spec);
+    let specs = try_seqspec_split(&spec).map_err(anyhow::Error::msg)?;
 
     // Determine prefix (name + "." or "spec.")
     let prefix = args
@@ -45,52 +54,80 @@ pub fn run_split(args: &SplitArgs) {
         .map(|s| format!("{}.", s))
         .unwrap_or_else(|| "spec.".to_string());
 
-    // Ensure output directory exists
-    let _ = fs::create_dir_all(&args.output);
-
-    for mut spec_m in specs {
-        let modality = spec_m
-            .list_modalities()
-            .first()
-            .cloned()
-            .unwrap_or_default();
+    fs::create_dir_all(&args.output)
+        .with_context(|| format!("Cannot create {}", args.output.display()))?;
+    for spec_m in specs {
+        let modality = &spec_m.modalities[0];
         let out_path = args.output.join(format!("{}{}.yaml", prefix, modality));
-        spec_m.update_spec();
-        let bytes = spec_m.to_bytes().expect("serialize to YAML");
-        let mut f = fs::File::create(out_path).expect("create output file");
-        f.write_all(&bytes).expect("write YAML");
+        fs::write(&out_path, formatted_yaml(&spec_m)?)
+            .with_context(|| format!("Cannot write {}", out_path.display()))?;
     }
+    Ok(())
+}
+
+// Select by position, not by ID: read IDs can repeat, and the Python binding
+// needs the original typed models to construct an independent assay.
+pub(crate) struct SplitPart<'a> {
+    pub modality: &'a str,
+    pub library: usize,
+    pub reads: Vec<usize>,
+}
+
+pub(crate) fn split_parts<'a>(
+    modalities: &'a [String],
+    root_ids: impl Iterator<Item = Option<&'a str>> + Clone + 'a,
+    read_modalities: impl Iterator<Item = Option<&'a str>> + Clone + 'a,
+) -> impl Iterator<Item = Result<SplitPart<'a>, String>> + 'a {
+    modalities.iter().map(move |modality| {
+        let library = library_position(modalities, modality, root_ids.clone())?;
+        let reads = read_modalities
+            .clone()
+            .enumerate()
+            .filter_map(|(i, label)| (label == Some(modality.as_str())).then_some(i))
+            .collect();
+        Ok(SplitPart {
+            modality,
+            library,
+            reads,
+        })
+    })
 }
 
 pub fn seqspec_split(spec: &Assay) -> Vec<Assay> {
-    let mut specs: Vec<Assay> = Vec::new();
-    let modalities = spec.list_modalities();
-    for modality in modalities {
-        let sequence_spec = spec.get_seqspec(&modality);
-        let library_spec = vec![spec
-            .get_libspec(&modality)
-            .expect("modality not found in library_spec")];
+    try_seqspec_split(spec).expect("invalid split specification")
+}
 
+pub fn try_seqspec_split(spec: &Assay) -> Result<Vec<Assay>, String> {
+    let mut specs = Vec::with_capacity(spec.modalities.len());
+    for part in split_parts(
+        &spec.modalities,
+        spec.library_spec.iter().map(|r| Some(r.region_id.as_str())),
+        spec.sequence_spec.iter().map(|r| Some(r.modality.as_str())),
+    ) {
+        let part = part?;
         let mut spec_m = Assay::new(
             spec.assay_id.clone(),
             spec.name.clone(),
             spec.doi.clone(),
             spec.date.clone(),
             spec.description.clone(),
-            vec![modality.clone()],
+            vec![part.modality.to_owned()],
             spec.lib_struct.clone(),
-            sequence_spec,
-            library_spec,
+            part.reads
+                .iter()
+                .map(|&i| spec.sequence_spec[i].clone())
+                .collect(),
+            vec![spec.library_spec[part.library].clone()],
             spec.sequence_protocol.clone(),
             spec.sequence_kit.clone(),
             spec.library_protocol.clone(),
             spec.library_kit.clone(),
             spec.seqspec_version.clone(),
         );
-        spec_m.update_spec();
+        spec_m.try_update_spec()?;
         specs.push(spec_m);
     }
-    specs
+    Ok(specs)
 }
 
 #[cfg(test)]
@@ -100,6 +137,28 @@ mod tests {
 
     fn dogma_spec() -> Assay {
         load_spec(&PathBuf::from("tests/fixtures/spec.yaml"))
+    }
+
+    #[test]
+    fn split_formats_only_the_independent_outputs() {
+        let mut spec = dogma_spec();
+        spec.library_spec[0].sequence = "stale".into();
+        spec.modalities.push(spec.modalities[0].clone());
+        let mut parts = try_seqspec_split(&spec).unwrap();
+        let repeated = parts.pop().unwrap();
+        let first = &mut parts[0];
+        assert_ne!(first.library_spec[0].sequence, "stale");
+        first.library_spec[0].region_id.clear();
+        first.sequence_spec[0].read_id.clear();
+        first.sequence_protocol.as_mut().unwrap()[0].name.clear();
+        assert_eq!(spec.library_spec[0].sequence, "stale");
+        for original in [&spec, &repeated] {
+            assert_eq!(original.library_spec[0].region_id, "protein");
+            assert_eq!(original.sequence_spec[0].read_id, "protein_R1");
+            assert!(!original.sequence_protocol.as_ref().unwrap()[0]
+                .name
+                .is_empty());
+        }
     }
 
     #[test]

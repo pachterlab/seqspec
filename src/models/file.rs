@@ -1,3 +1,4 @@
+use super::onlist::Onlist;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -9,6 +10,20 @@ pub struct File {
     pub url: String,
     pub urltype: String,
     pub md5: String,
+}
+
+impl From<Onlist> for File {
+    fn from(ol: Onlist) -> Self {
+        Self {
+            file_id: ol.file_id,
+            filename: ol.filename,
+            filetype: ol.filetype,
+            filesize: ol.filesize,
+            url: ol.url,
+            urltype: ol.urltype,
+            md5: ol.md5,
+        }
+    }
 }
 
 impl File {

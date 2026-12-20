@@ -14,6 +14,8 @@ from typing import Iterable, Union
 
 from pydantic_core import core_schema
 
+from seqspec import _native
+
 
 class RegionType(str):
     """String-like region type value.
@@ -178,6 +180,8 @@ def region_type_display(region_type: RegionTypeValue | str | list[str]) -> str:
 
 
 def normalize_region_type_value(value: str) -> list[str]:
+    if _native.core is not None:
+        return _native.core.normalize_region_type(value)
     if is_ontology_term(value):
         return [value]
     return LEGACY_REGION_TYPE_MAP.get(value, [value])
@@ -194,6 +198,10 @@ def region_type_matches(
     region_type: RegionTypeValue | str | list[str], query: str | RegionType
 ) -> bool:
     query_text = str(query)
+    if _native.core is not None:
+        return _native.core.region_type_matches(
+            region_type_values(region_type), query_text
+        )
     raw_values = set(region_type_values(region_type))
     if query_text in raw_values:
         return True
@@ -207,6 +215,8 @@ def region_type_matches(
 
 
 def upgrade_region_type(region_type: RegionTypeValue | str | list[str]) -> list[str]:
+    if _native.core is not None:
+        return _native.core.upgrade_region_type(region_type_values(region_type))
     terms: list[str] = []
     seen: set[str] = set()
     for value in region_type_values(region_type):

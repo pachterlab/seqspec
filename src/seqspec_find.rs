@@ -1,5 +1,5 @@
 use crate::auth::RemoteAccess;
-use crate::seqspec_file::seqspec_file as seqspec_file_lookup;
+use crate::seqspec_file::{grouped_files, FileLocation};
 use crate::utils;
 use std::fs;
 use std::io::Write;
@@ -71,7 +71,11 @@ pub fn run_find(args: &FindArgs) {
         std::process::exit(1);
     });
 
-    let found = seqspec_find(&spec, &args.selector, &args.modality, args.id.as_deref());
+    let found = try_seqspec_find(&spec, &args.selector, &args.modality, args.id.as_deref())
+        .unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(1);
+        });
     let yaml_str = match found {
         FindResult::Reads(v) => serde_yaml::to_string(&v).unwrap(),
         FindResult::Regions(v) => serde_yaml::to_string(&v).unwrap(),
@@ -86,31 +90,86 @@ pub fn run_find(args: &FindArgs) {
     }
 }
 
+/// Indices are relative to the input assay, not to a filtered list of reads.
+pub(crate) enum FindLocations {
+    Reads(Vec<usize>),
+    Regions(Vec<Vec<usize>>),
+    Files(Vec<FileLocation>),
+}
+
+pub(crate) fn find_locations(
+    spec: &Assay,
+    selector: &str,
+    modality: &str,
+    id: Option<&str>,
+) -> Result<FindLocations, String> {
+    match selector {
+        "read" => Ok(FindLocations::Reads(
+            spec.sequence_spec
+                .iter()
+                .enumerate()
+                .filter(|(_, read)| read.modality == modality && Some(read.read_id.as_str()) == id)
+                .map(|(i, _)| i)
+                .collect(),
+        )),
+        "region" | "region-type" => {
+            let mut paths = Vec::new();
+            if let Some(id) = id {
+                let root = spec.library_index(modality)?;
+                spec.library_spec[root].visit(&mut vec![root], &mut |region, path| {
+                    let matches = if selector == "region" {
+                        region.region_id == id
+                    } else {
+                        region.region_type.matches(id)
+                    };
+                    if matches {
+                        paths.push(path.to_vec());
+                    }
+                });
+            }
+            Ok(FindLocations::Regions(paths))
+        }
+        "file" => {
+            let files = match id {
+                None => Vec::new(),
+                Some(id) => grouped_files(spec, modality, "file", None)?
+                    .into_values()
+                    .flatten()
+                    .filter(|f| f.id(spec) == id)
+                    .collect(),
+            };
+            Ok(FindLocations::Files(files))
+        }
+        _ => Err(format!("Invalid selector: {selector}")),
+    }
+}
+
 pub fn find_by_region_type(spec: &Assay, modality: &str, region_type: &str) -> Vec<Region> {
-    let m = spec.get_libspec(modality);
-    m.unwrap().get_region_by_region_type(region_type)
+    match seqspec_find(spec, "region-type", modality, Some(region_type)) {
+        FindResult::Regions(regions) => regions,
+        _ => unreachable!(),
+    }
 }
 
 pub fn find_by_region_id(spec: &Assay, modality: &str, region_id: &str) -> Vec<Region> {
-    let m = spec.get_libspec(modality);
-    match m {
-        Some(m) => m.get_region_by_id(region_id),
-        None => Vec::new(),
+    match seqspec_find(spec, "region", modality, Some(region_id)) {
+        FindResult::Regions(regions) => regions,
+        _ => unreachable!(),
     }
 }
 
 pub fn find_by_file_id(spec: &Assay, modality: &str, file_id: &str) -> Vec<File> {
-    let selector = "file".to_string();
-    seqspec_file_lookup(spec, modality, None, &selector)
-        .into_values()
-        .flatten()
-        .filter(|f| f.file_id == file_id)
-        .collect()
+    match seqspec_find(spec, "file", modality, Some(file_id)) {
+        FindResult::Files(files) => files,
+        _ => unreachable!(),
+    }
 }
 
 pub fn find_by_read_id(spec: &Assay, modality: &str, read_id: &str) -> Vec<Read> {
-    let m = spec.get_seqspec(modality);
-    m.iter().filter(|r| r.read_id == read_id).cloned().collect()
+    match seqspec_find(spec, "read", modality, Some(read_id)) {
+        FindResult::Reads(reads) => reads,
+        _ => unreachable!(),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -120,22 +179,37 @@ pub enum FindResult {
     Files(Vec<File>),
 }
 
+pub fn try_seqspec_find(
+    spec: &Assay,
+    selector: &str,
+    modality: &str,
+    id: Option<&str>,
+) -> Result<FindResult, String> {
+    Ok(match find_locations(spec, selector, modality, id)? {
+        FindLocations::Reads(indices) => FindResult::Reads(
+            indices
+                .into_iter()
+                .map(|i| spec.sequence_spec[i].clone())
+                .collect(),
+        ),
+        FindLocations::Regions(paths) => FindResult::Regions(
+            paths
+                .into_iter()
+                .map(|path| spec.region_at(&path).clone())
+                .collect(),
+        ),
+        FindLocations::Files(files) => {
+            FindResult::Files(files.into_iter().map(|entry| entry.to_file(spec)).collect())
+        }
+    })
+}
+
 pub fn seqspec_find(spec: &Assay, selector: &str, modality: &str, id: Option<&str>) -> FindResult {
-    let Some(id) = id else {
-        return match selector {
-            "read" => FindResult::Reads(Vec::new()),
-            "region" | "region-type" => FindResult::Regions(Vec::new()),
-            "file" => FindResult::Files(Vec::new()),
-            _ => panic!("Invalid selector: {}", selector),
-        };
-    };
-    match selector {
-        "read" => FindResult::Reads(find_by_read_id(spec, modality, id)),
-        "region" => FindResult::Regions(find_by_region_id(spec, modality, id)),
-        "file" => FindResult::Files(find_by_file_id(spec, modality, id)),
-        "region-type" => FindResult::Regions(find_by_region_type(spec, modality, id)),
-        _ => panic!("Invalid selector: {}", selector),
-    }
+    try_seqspec_find(spec, selector, modality, id).unwrap_or_else(|_| match selector {
+        "read" => FindResult::Reads(Vec::new()),
+        "file" => FindResult::Files(Vec::new()),
+        _ => FindResult::Regions(Vec::new()),
+    })
 }
 
 #[cfg(test)]
@@ -146,6 +220,38 @@ mod tests {
 
     fn dogma_spec() -> Assay {
         load_spec(&PathBuf::from("tests/fixtures/spec.yaml"))
+    }
+
+    #[test]
+    fn repeated_file_ids_keep_document_order() {
+        let mut spec = load_spec(&PathBuf::from("tests/fixtures/onlist_read_clip/spec.yaml"));
+        spec.sequence_spec[0].files[0].file_id = "shared".into();
+        for region in &mut spec.library_spec[0].regions {
+            if let Some(onlist) = &mut region.onlist {
+                onlist.file_id = "shared".into();
+            }
+        }
+        let matches = find_by_file_id(&spec, "rna", "shared");
+        let filenames: Vec<_> = matches.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(
+            filenames,
+            ["rna_read.fastq.gz", "barcode_a.txt", "barcode_b.txt"]
+        );
+    }
+
+    #[test]
+    fn invalid_queries_do_not_panic() {
+        let spec = dogma_spec();
+        for selector in ["region", "region-type", "file"] {
+            assert!(try_seqspec_find(&spec, selector, "missing", None).is_ok());
+            assert_eq!(
+                try_seqspec_find(&spec, selector, "missing", Some("x")).unwrap_err(),
+                "Modality 'missing' does not exist"
+            );
+        }
+        assert!(try_seqspec_find(&spec, "unknown", "rna", Some("x")).is_err());
+        assert!(find_by_region_type(&spec, "missing", "barcode").is_empty());
+        assert!(find_by_file_id(&spec, "missing", "x").is_empty());
     }
 
     #[test]

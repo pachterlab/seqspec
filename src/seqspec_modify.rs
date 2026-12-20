@@ -1,3 +1,4 @@
+use crate::compat::CompatFile;
 use crate::models::assay::Assay;
 use crate::models::file::File;
 use crate::models::region_type::RegionTypeValue;
@@ -52,9 +53,14 @@ pub fn run_modify(args: &ModifyArgs) {
     validate_modify_args(args);
     let mut spec = utils::load_spec(&args.yaml);
 
-    let keys: Vec<Value> = serde_json::from_str(&args.keys).expect("--keys must be a JSON array");
-    let selector = args.selector.as_str();
-    spec = seqspec_modify(spec, &args.modality, keys, selector);
+    let keys: Vec<Value> = serde_json::from_str(&args.keys).unwrap_or_else(|err| {
+        eprintln!("--keys must be a JSON array: {err}");
+        std::process::exit(1);
+    });
+    apply_modify(&mut spec, &args.modality, &keys, &args.selector).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
 
     spec.update_spec();
 
@@ -81,18 +87,31 @@ fn validate_modify_args(args: &ModifyArgs) {
 }
 
 pub fn seqspec_modify(mut spec: Assay, modality: &str, keys: Vec<Value>, selector: &str) -> Assay {
-    match selector {
-        "read" => modify_reads(&mut spec, modality, &keys),
-        "region" => modify_regions(&mut spec, modality, &keys),
-        "file" => modify_files(&mut spec, modality, &keys),
-        "seqkit" => modify_seqkits(&mut spec, &keys),
-        "seqprotocol" => modify_seqprotocols(&mut spec, &keys),
-        "libkit" => modify_libkits(&mut spec, &keys),
-        "libprotocol" => modify_libprotocols(&mut spec, &keys),
-        "assay" => modify_assay(&mut spec, &keys),
-        _ => (),
+    // Keep the infallible API: an invalid file replacement leaves the assay intact.
+    if let Err(err) = apply_modify(&mut spec, modality, &keys, selector) {
+        eprintln!("{err}");
     }
     spec
+}
+
+fn apply_modify(
+    spec: &mut Assay,
+    modality: &str,
+    keys: &[Value],
+    selector: &str,
+) -> Result<(), String> {
+    match selector {
+        "read" => modify_reads(spec, modality, keys)?,
+        "region" => modify_regions(spec, modality, keys),
+        "file" => modify_files(spec, modality, keys),
+        "seqkit" => modify_seqkits(spec, modality, keys),
+        "seqprotocol" => modify_seqprotocols(spec, modality, keys),
+        "libkit" => modify_libkits(spec, modality, keys),
+        "libprotocol" => modify_libprotocols(spec, modality, keys),
+        "assay" => modify_assay(spec, keys),
+        _ => (),
+    }
+    Ok(())
 }
 
 fn vstr(v: &Value, key: &str) -> Option<String> {
@@ -108,8 +127,28 @@ fn vi64(v: &Value, key: &str) -> Option<i64> {
     v.get(key).and_then(|x| x.as_i64())
 }
 
-fn modify_reads(spec: &mut Assay, modality: &str, keys: &Vec<Value>) {
-    for patch in keys {
+fn read_patch_files(patch: &Value) -> Result<Option<Vec<File>>, String> {
+    let Some(value) = patch.get("files").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let files: Vec<CompatFile> = serde_json::from_value(value.clone())
+        .map_err(|err| format!("Invalid read files: {err}"))?;
+    if files
+        .iter()
+        .any(|f| f.file_id.is_none() && f.filename.is_none())
+    {
+        return Err("Each read file needs a file_id or filename".into());
+    }
+    Ok(Some(files.into_iter().map(CompatFile::into_file).collect()))
+}
+
+fn modify_reads(spec: &mut Assay, modality: &str, keys: &[Value]) -> Result<(), String> {
+    // Validate the entire batch before replacing any file lists.
+    let files = keys
+        .iter()
+        .map(read_patch_files)
+        .collect::<Result<Vec<_>, _>>()?;
+    for (patch, files_opt) in keys.iter().zip(files) {
         let Some(read_id) = vstr(patch, "read_id") else {
             continue;
         };
@@ -118,41 +157,6 @@ fn modify_reads(spec: &mut Assay, modality: &str, keys: &Vec<Value>) {
             .iter_mut()
             .find(|r| r.modality == modality && r.read_id == read_id)
         {
-            // files optional
-            let files_opt: Option<Vec<File>> = patch.get("files").and_then(|arr| {
-                arr.as_array().map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|it| {
-                            Some(File::new(
-                                it.get("file_id")?.as_str()?.to_string(),
-                                it.get("filename")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                                it.get("filetype")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                                it.get("filesize").and_then(|x| x.as_i64()).unwrap_or(0),
-                                it.get("url")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                                it.get("urltype")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                                it.get("md5")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                            ))
-                        })
-                        .collect()
-                })
-            });
-
             rd.update_read_by_id(
                 vstr(patch, "read_id"),
                 vstr(patch, "name"),
@@ -165,9 +169,10 @@ fn modify_reads(spec: &mut Assay, modality: &str, keys: &Vec<Value>) {
             );
         }
     }
+    Ok(())
 }
 
-fn modify_regions(spec: &mut Assay, modality: &str, keys: &Vec<Value>) {
+fn modify_regions(spec: &mut Assay, modality: &str, keys: &[Value]) {
     // find index for modality to get mutable region tree
     if let Some(idx) = spec.modalities.iter().position(|m| m == modality) {
         if let Some(target) = spec.library_spec.get_mut(idx) {
@@ -190,7 +195,7 @@ fn modify_regions(spec: &mut Assay, modality: &str, keys: &Vec<Value>) {
     }
 }
 
-fn modify_files(spec: &mut Assay, modality: &str, keys: &Vec<Value>) {
+fn modify_files(spec: &mut Assay, modality: &str, keys: &[Value]) {
     for patch in keys {
         let Some(file_id) = vstr(patch, "file_id") else {
             continue;
@@ -226,13 +231,16 @@ fn modify_files(spec: &mut Assay, modality: &str, keys: &Vec<Value>) {
     }
 }
 
-fn modify_seqkits(spec: &mut Assay, keys: &Vec<Value>) {
+fn modify_seqkits(spec: &mut Assay, modality: &str, keys: &[Value]) {
     if let Some(kits) = spec.sequence_kit.as_mut() {
         for patch in keys {
             let Some(kit_id) = vstr(patch, "kit_id") else {
                 continue;
             };
-            if let Some(k) = kits.iter_mut().find(|k| k.kit_id == kit_id) {
+            if let Some(k) = kits
+                .iter_mut()
+                .find(|k| k.kit_id == kit_id && k.modality == modality)
+            {
                 if let Some(v) = vstr(patch, "name") {
                     k.name = Some(v);
                 }
@@ -244,13 +252,16 @@ fn modify_seqkits(spec: &mut Assay, keys: &Vec<Value>) {
     }
 }
 
-fn modify_seqprotocols(spec: &mut Assay, keys: &Vec<Value>) {
+fn modify_seqprotocols(spec: &mut Assay, modality: &str, keys: &[Value]) {
     if let Some(protocols) = spec.sequence_protocol.as_mut() {
         for patch in keys {
             let Some(protocol_id) = vstr(patch, "protocol_id") else {
                 continue;
             };
-            if let Some(p) = protocols.iter_mut().find(|p| p.protocol_id == protocol_id) {
+            if let Some(p) = protocols
+                .iter_mut()
+                .find(|p| p.protocol_id == protocol_id && p.modality == modality)
+            {
                 if let Some(v) = vstr(patch, "name") {
                     p.name = v;
                 }
@@ -262,13 +273,16 @@ fn modify_seqprotocols(spec: &mut Assay, keys: &Vec<Value>) {
     }
 }
 
-fn modify_libkits(spec: &mut Assay, keys: &Vec<Value>) {
+fn modify_libkits(spec: &mut Assay, modality: &str, keys: &[Value]) {
     if let Some(kits) = spec.library_kit.as_mut() {
         for patch in keys {
             let Some(kit_id) = vstr(patch, "kit_id") else {
                 continue;
             };
-            if let Some(k) = kits.iter_mut().find(|k| k.kit_id == kit_id) {
+            if let Some(k) = kits
+                .iter_mut()
+                .find(|k| k.kit_id == kit_id && k.modality == modality)
+            {
                 if let Some(v) = vstr(patch, "name") {
                     k.name = Some(v);
                 }
@@ -280,13 +294,16 @@ fn modify_libkits(spec: &mut Assay, keys: &Vec<Value>) {
     }
 }
 
-fn modify_libprotocols(spec: &mut Assay, keys: &Vec<Value>) {
+fn modify_libprotocols(spec: &mut Assay, modality: &str, keys: &[Value]) {
     if let Some(protocols) = spec.library_protocol.as_mut() {
         for patch in keys {
             let Some(protocol_id) = vstr(patch, "protocol_id") else {
                 continue;
             };
-            if let Some(p) = protocols.iter_mut().find(|p| p.protocol_id == protocol_id) {
+            if let Some(p) = protocols
+                .iter_mut()
+                .find(|p| p.protocol_id == protocol_id && p.modality == modality)
+            {
                 if let Some(v) = vstr(patch, "name") {
                     p.name = v;
                 }
@@ -298,7 +315,7 @@ fn modify_libprotocols(spec: &mut Assay, keys: &Vec<Value>) {
     }
 }
 
-fn modify_assay(spec: &mut Assay, keys: &Vec<Value>) {
+fn modify_assay(spec: &mut Assay, keys: &[Value]) {
     for patch in keys {
         let Some(assay_id) = vstr(patch, "assay_id") else {
             continue;

@@ -4,6 +4,27 @@ use crate::models::onlist::Onlist;
 use crate::models::region_type::{RegionType, RegionTypeValue};
 use crate::utils::complement_seq;
 
+/// A leaf contributes its formatted sequence to every ancestor. A placeholder
+/// on an internal node only changes that node, not what its ancestors see.
+pub(crate) fn formatted_sequence(
+    kind: &str,
+    literal: &str,
+    min_len: impl FnOnce() -> Result<i64, &'static str>,
+) -> Result<String, &'static str> {
+    let base = match kind {
+        "random" => 'X',
+        "onlist" => 'N',
+        _ => return Ok(literal.to_owned()),
+    };
+    let len = usize::try_from(min_len()?.max(0)).map_err(|_| "invalid length")?;
+    let mut sequence = String::new();
+    sequence
+        .try_reserve_exact(len)
+        .map_err(|_| "sequence too long")?;
+    sequence.extend(std::iter::repeat_n(base, len));
+    Ok(sequence)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Region {
     pub region_id: String,
@@ -86,7 +107,7 @@ impl Region {
     pub fn get_sequence(&self) -> String {
         if self.regions.is_empty() {
             if self.sequence.is_empty() {
-                "X".repeat(self.min_len as usize)
+                "X".repeat(self.min_len.max(0) as usize)
             } else {
                 self.sequence.clone()
             }
@@ -115,52 +136,78 @@ impl Region {
     }
 
     pub fn update_attr(&mut self) {
-        for r in &mut self.regions {
-            r.update_attr();
-        }
-        let (mn, mx) = self.get_len();
-        self.min_len = mn;
-        self.max_len = mx;
+        self.try_update_attr().expect("invalid region length");
+    }
 
-        self.sequence = match self.sequence_type.as_str() {
-            "random" => "X".repeat(self.min_len as usize),
-            "onlist" => "N".repeat(self.min_len as usize),
-            _ => self.get_sequence(),
+    pub(crate) fn try_update_attr(&mut self) -> Result<(), &'static str> {
+        self.update_tree(&mut String::new())
+    }
+
+    fn update_tree(&mut self, leaves: &mut String) -> Result<(), &'static str> {
+        let start = leaves.len();
+        if !self.regions.is_empty() {
+            let (mut min, mut max) = (0_i64, 0_i64);
+            for child in &mut self.regions {
+                child.update_tree(leaves)?;
+                min = min
+                    .checked_add(child.min_len)
+                    .ok_or("minimum length overflow")?;
+                max = max
+                    .checked_add(child.max_len)
+                    .ok_or("maximum length overflow")?;
+            }
+            self.min_len = min;
+            self.max_len = max;
+        }
+
+        let literal = if self.regions.is_empty() {
+            &self.sequence
+        } else {
+            &leaves[start..]
         };
+        self.sequence = formatted_sequence(&self.sequence_type, literal, || Ok(self.min_len))?;
+        if self.regions.is_empty() {
+            leaves.push_str(&self.sequence);
+        }
+        Ok(())
     }
 
     // ---- Queries ----------------------------------------------------
-    pub fn get_region_by_id(&self, region_id: &str) -> Vec<Region> {
+    /// Walk the tree in document order, retaining child indices for callers
+    /// that need to refer back to an existing region rather than clone it.
+    pub(crate) fn visit<'a>(
+        &'a self,
+        path: &mut Vec<usize>,
+        f: &mut impl FnMut(&'a Region, &[usize]),
+    ) {
+        f(self, path);
+        for (i, child) in self.regions.iter().enumerate() {
+            path.push(i);
+            child.visit(path, f);
+            path.pop();
+        }
+    }
+
+    fn select(&self, matches: impl Fn(&Region) -> bool) -> Vec<Region> {
         let mut found = Vec::new();
-        if self.region_id == region_id {
-            found.push(self.clone());
-        }
-        for r in &self.regions {
-            found.extend(r.get_region_by_id(region_id));
-        }
+        self.visit(&mut Vec::new(), &mut |region, _| {
+            if matches(region) {
+                found.push(region.clone());
+            }
+        });
         found
+    }
+
+    pub fn get_region_by_id(&self, region_id: &str) -> Vec<Region> {
+        self.select(|r| r.region_id == region_id)
     }
 
     pub fn get_region_by_region_type(&self, region_type: &str) -> Vec<Region> {
-        let mut found = Vec::new();
-        if self.region_type.matches(region_type) {
-            found.push(self.clone());
-        }
-        for r in &self.regions {
-            found.extend(r.get_region_by_region_type(region_type));
-        }
-        found
+        self.select(|r| r.region_type.matches(region_type))
     }
 
     pub fn get_onlist_regions(&self) -> Vec<Region> {
-        let mut found = Vec::new();
-        if self.onlist.is_some() {
-            found.push(self.clone());
-        }
-        for r in &self.regions {
-            found.extend(r.get_onlist_regions());
-        }
-        found
+        self.select(|r| r.onlist.is_some())
     }
 
     pub fn get_onlist(&self) -> Option<Onlist> {
@@ -181,18 +228,28 @@ impl Region {
 
     pub fn get_leaves_with_region_id(&self, region_id: &str) -> Vec<Region> {
         let mut leaves = Vec::new();
-        if self.region_id == region_id {
-            // if it matches, include this node (don’t descend)
-            leaves.push(self.clone());
-        } else if self.regions.is_empty() {
-            // if atomic, include it
-            leaves.push(self.clone());
-        } else {
-            for r in &self.regions {
-                leaves.extend(r.get_leaves_with_region_id(region_id));
-            }
-        }
+        self.visit_leaves_with_region_id(region_id, &mut Vec::new(), &mut |r, _| {
+            leaves.push(r.clone());
+        });
         leaves
+    }
+
+    /// A primer can be a parent region. Stop at that node instead of its children.
+    pub(crate) fn visit_leaves_with_region_id<'a>(
+        &'a self,
+        region_id: &str,
+        path: &mut Vec<usize>,
+        f: &mut impl FnMut(&'a Region, &[usize]),
+    ) {
+        if self.region_id == region_id || self.regions.is_empty() {
+            f(self, path);
+            return;
+        }
+        for (index, child) in self.regions.iter().enumerate() {
+            path.push(index);
+            child.visit_leaves_with_region_id(region_id, path, f);
+            path.pop();
+        }
     }
 
     pub fn get_leaf_region_types(&self) -> Vec<String> {

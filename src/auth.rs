@@ -186,44 +186,51 @@ impl AuthRegistry {
         host: &str,
         selected_profile: Option<&str>,
     ) -> Result<Option<(String, &AuthProfile)>> {
-        if let Some(profile_name) = selected_profile {
-            let profile = self.profiles.get(profile_name).ok_or_else(|| {
-                anyhow!(
-                    "auth profile '{}' is not defined in {}",
-                    profile_name,
-                    display_config_path(&self.location)
-                )
-            })?;
-            if !profile.matches_host(host) {
-                bail!(
-                    "auth profile '{}' does not match host '{}'",
-                    profile_name,
-                    host
-                );
+        let selected = select_profile(
+            self.profiles
+                .iter()
+                .map(|(name, profile)| (name.as_str(), profile.matches_host(host))),
+            host,
+            selected_profile,
+            &display_config_path(&self.location),
+        )?;
+        Ok(selected.map(|name| (name.to_owned(), &self.profiles[name])))
+    }
+}
+
+/// Keep input order in ambiguity errors. Python dictionaries use insertion
+/// order, whereas the standalone client's profile map is sorted by name.
+pub(crate) fn select_profile<'a>(
+    profiles: impl Iterator<Item = (&'a str, bool)>,
+    host: &str,
+    selected: Option<&str>,
+    path: &str,
+) -> Result<Option<&'a str>> {
+    let mut matches = Vec::new();
+    for (name, matched) in profiles {
+        if let Some(requested) = selected {
+            if requested != name {
+                continue;
             }
-            return Ok(Some((profile_name.to_string(), profile)));
+            if !matched {
+                bail!("auth profile '{name}' does not match host '{host}'");
+            }
+            return Ok(Some(name));
         }
-
-        let matches: Vec<(String, &AuthProfile)> = self
-            .profiles
-            .iter()
-            .filter(|(_, profile)| profile.matches_host(host))
-            .map(|(name, profile)| (name.clone(), profile))
-            .collect();
-
-        match matches.len() {
-            0 => Ok(None),
-            1 => Ok(matches.into_iter().next()),
-            _ => {
-                let names = matches
-                    .into_iter()
-                    .map(|(name, _)| name)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                bail!("multiple auth profiles match host '{}': {}", host, names)
-            }
+        if matched {
+            matches.push(name);
         }
     }
+    if let Some(name) = selected {
+        bail!("auth profile '{name}' is not defined in {path}");
+    }
+    if matches.len() > 1 {
+        bail!(
+            "multiple auth profiles match host '{host}': {}",
+            matches.join(", ")
+        );
+    }
+    Ok(matches.pop())
 }
 
 impl AuthProfile {
@@ -383,36 +390,37 @@ pub fn init_profile(profile_name: &str, profile: AuthProfile) -> Result<InitProf
 }
 
 fn config_location() -> ConfigLocation {
-    if let Some(path) = env::var_os(AUTH_CONFIG_ENV).map(PathBuf::from) {
-        return ConfigLocation {
-            exists: path.exists(),
-            path: Some(path),
-            source: format!("env:{}", AUTH_CONFIG_ENV),
-        };
-    }
+    location_from_paths(
+        env::var_os(AUTH_CONFIG_ENV).map(PathBuf::from),
+        env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        env::var_os("HOME").map(PathBuf::from),
+    )
+}
 
-    if let Some(base) = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
-        let path = base.join("seqspec").join("auth.toml");
-        return ConfigLocation {
-            exists: path.exists(),
-            path: Some(path),
-            source: "xdg_config_home".to_string(),
-        };
-    }
-
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        let path = home.join(".config").join("seqspec").join("auth.toml");
-        return ConfigLocation {
-            exists: path.exists(),
-            path: Some(path),
-            source: "home_default".to_string(),
-        };
-    }
-
+pub(crate) fn location_from_paths(
+    explicit: Option<PathBuf>,
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> ConfigLocation {
+    let (path, source) = if let Some(path) = explicit {
+        (Some(path), format!("env:{AUTH_CONFIG_ENV}"))
+    } else if let Some(base) = xdg {
+        (
+            Some(base.join("seqspec/auth.toml")),
+            "xdg_config_home".to_string(),
+        )
+    } else if let Some(home) = home {
+        (
+            Some(home.join(".config/seqspec/auth.toml")),
+            "home_default".to_string(),
+        )
+    } else {
+        (None, "unavailable".to_string())
+    };
     ConfigLocation {
-        path: None,
-        source: "unavailable".to_string(),
-        exists: false,
+        exists: path.as_ref().is_some_and(|p| p.exists()),
+        path,
+        source,
     }
 }
 

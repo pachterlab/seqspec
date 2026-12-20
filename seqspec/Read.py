@@ -18,8 +18,8 @@ class Read(BaseModel):
     strand: str
     files: List[File] = Field(default_factory=list)
 
-    def set_files(self, files: List[File] = []):
-        self.files = files
+    def set_files(self, files: Optional[List[File]] = None):
+        self.files = [] if files is None else files
 
     def __repr__(self) -> str:
         strand = "+" if self.strand == "pos" else "-"

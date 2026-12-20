@@ -185,6 +185,7 @@ struct RegionInput {
     sequence: Option<String>,
     min_len: Option<i64>,
     max_len: Option<i64>,
+    onlist: Option<crate::compat::CompatOnlist>,
     regions: Option<Vec<RegionInput>>, // allow nested
 }
 
@@ -207,7 +208,9 @@ impl RegionInput {
             self.sequence.clone().unwrap_or_default(),
             self.min_len.unwrap_or(0),
             self.max_len.unwrap_or(0),
-            None,
+            self.onlist
+                .clone()
+                .map(crate::compat::CompatOnlist::into_onlist),
             children,
         ))
     }
@@ -233,8 +236,10 @@ fn load_reads_from_value(val: &Value, modality: &str) -> Vec<Read> {
 }
 
 fn load_regions_from_value(val: &Value) -> Vec<Region> {
-    let arr = match val {
+    let arr: &[Value] = match val {
         Value::Array(items) => items,
+        // A joined region also has a "regions" field; it is not a list wrapper.
+        Value::Object(map) if map.contains_key("region_id") => std::slice::from_ref(val),
         Value::Object(map) => map
             .get("regions")
             .and_then(Value::as_array)

@@ -54,6 +54,48 @@ pub struct Assay {
     pub library_spec: Vec<Region>,
 }
 
+/// Keep the first declared position, even when a modality is repeated.
+/// An edited Python region can have a null ID, distinct from an absent root.
+pub(crate) fn library_position<'a>(
+    modalities: &[String],
+    modality: &str,
+    mut root_ids: impl Iterator<Item = Option<&'a str>>,
+) -> Result<usize, String> {
+    let missing = || format!("Modality '{modality}' does not exist");
+    let index = modalities
+        .iter()
+        .position(|m| m == modality)
+        .ok_or_else(missing)?;
+    let id = root_ids.nth(index).ok_or_else(missing)?;
+    if id != Some(modality) {
+        return Err(format!(
+            "Top-level region id '{}' does not correspond to modality '{modality}'",
+            id.unwrap_or("None")
+        ));
+    }
+    Ok(index)
+}
+
+// An unknown read anchor appends. An unknown region anchor is an error.
+pub(crate) fn insertion_index<'a>(
+    mut ids: impl ExactSizeIterator<Item = Option<&'a str>>,
+    after: Option<&str>,
+    region: bool,
+    modality: &str,
+) -> Result<usize, String> {
+    let Some(anchor) = after.filter(|s| !region || !s.is_empty()) else {
+        return Ok(0);
+    };
+    let end = ids.len();
+    match ids.position(|id| id == Some(anchor)) {
+        Some(i) => Ok(i + 1),
+        None if !region => Ok(end),
+        None => Err(format!(
+            "No region with id '{anchor}' found under modality '{modality}'"
+        )),
+    }
+}
+
 impl Assay {
     #[allow(
         clippy::too_many_arguments,
@@ -123,9 +165,13 @@ impl Assay {
 
     // Core helpers ----------------------------------------------------
     pub fn update_spec(&mut self) {
-        for r in &mut self.library_spec {
-            r.update_attr();
-        }
+        self.try_update_spec().expect("invalid region length");
+    }
+
+    pub(crate) fn try_update_spec(&mut self) -> Result<(), &'static str> {
+        self.library_spec
+            .iter_mut()
+            .try_for_each(Region::try_update_attr)
     }
 
     pub fn list_modalities(&self) -> Vec<String> {
@@ -133,11 +179,24 @@ impl Assay {
     }
 
     pub fn get_libspec(&self, modality: &str) -> Option<Region> {
-        self.modalities
+        self.library_index(modality)
+            .ok()
+            .map(|i| self.library_spec[i].clone())
+    }
+
+    pub(crate) fn library_index(&self, modality: &str) -> Result<usize, String> {
+        library_position(
+            &self.modalities,
+            modality,
+            self.library_spec.iter().map(|r| Some(r.region_id.as_str())),
+        )
+    }
+
+    /// Resolve a nonempty path produced by a walk of this assay.
+    pub(crate) fn region_at(&self, path: &[usize]) -> &Region {
+        path[1..]
             .iter()
-            .position(|m| m == modality)
-            .and_then(|idx| self.library_spec.get(idx).cloned())
-            .filter(|region| region.region_id == modality)
+            .fold(&self.library_spec[path[0]], |r, &i| &r.regions[i])
     }
 
     pub fn get_seqspec(&self, modality: &str) -> Vec<Read> {
@@ -174,16 +233,12 @@ impl Assay {
             .get_mut(idx)
             .ok_or_else(|| format!("Library spec missing at modality '{modality}'"))?;
 
-        // Compute insertion index
-        let insert_idx = match after {
-            Some(aid) => target
-                .regions
-                .iter()
-                .position(|r| r.region_id == aid)
-                .map(|pos| pos + 1)
-                .ok_or_else(|| format!("No region with id '{aid}' under modality '{modality}'"))?,
-            None => 0,
-        };
+        let insert_idx = insertion_index(
+            target.regions.iter().map(|r| Some(r.region_id.as_str())),
+            after,
+            true,
+            modality,
+        )?;
 
         target.regions.splice(insert_idx..insert_idx, regions);
         target.update_attr();
@@ -209,16 +264,12 @@ impl Assay {
             r.modality.clone_from(&modality_owned);
         }
 
-        // compute insertion index
-        let insert_idx = match after {
-            Some(aid) => self
-                .sequence_spec
-                .iter()
-                .position(|r| r.read_id == aid)
-                .map(|p| p + 1) // insert after the found read
-                .unwrap_or(self.sequence_spec.len()), // if not found, append
-            None => 0, // insert at beginning
-        };
+        let insert_idx = insertion_index(
+            self.sequence_spec.iter().map(|r| Some(r.read_id.as_str())),
+            after,
+            false,
+            modality,
+        )?;
 
         // insert all reads at once
         self.sequence_spec.splice(insert_idx..insert_idx, reads);

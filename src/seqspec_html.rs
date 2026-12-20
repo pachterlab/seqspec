@@ -112,12 +112,24 @@ pub fn render_seqspec_html(spec: &Assay) -> Result<String, String> {
     let version_json =
         serde_json::to_string(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
 
-    Ok(TEMPLATE_HTML
+    Ok(render_payload(
+        &payload_json,
+        &repository_json,
+        &version_json,
+    ))
+}
+
+pub(crate) fn render_payload(
+    payload_json: &str,
+    repository_json: &str,
+    version_json: &str,
+) -> String {
+    TEMPLATE_HTML
         .replace("__STYLE__", STYLE_CSS)
         .replace("__APP__", APP_JS)
-        .replace("__DATA__", &payload_json)
-        .replace("__REPOSITORY__", &repository_json)
-        .replace("__TOOL_VERSION__", &version_json))
+        .replace("__DATA__", payload_json)
+        .replace("__REPOSITORY__", repository_json)
+        .replace("__TOOL_VERSION__", version_json)
 }
 
 pub fn build_seqspec_view_data(spec: &Assay) -> Result<SeqspecViewData, String> {
@@ -167,7 +179,7 @@ fn region_views(libspec: &Region) -> (Vec<RegionView>, Vec<RegionView>, i64) {
     walk_regions(&libspec.regions, 0, 0, None, Vec::new(), Vec::new())
 }
 
-fn walk_regions(
+pub(crate) fn walk_regions(
     regions: &[Region],
     depth: usize,
     bp_start: i64,
@@ -228,7 +240,7 @@ fn walk_regions(
     (region_nodes, leaf_regions, current_bp)
 }
 
-fn build_region_node(
+pub(crate) fn build_region_node(
     region: &Region,
     depth: usize,
     parent_region_id: Option<String>,
@@ -263,16 +275,19 @@ fn build_region_node(
 }
 
 fn project_read(libspec: &Region, read: &Read) -> Result<ReadView, String> {
+    projected_read(libspec, read).ok_or_else(|| {
+        format!(
+            "primer_id '{}' not found in library '{}'",
+            read.primer_id, libspec.region_id
+        )
+    })
+}
+
+pub(crate) fn projected_read(libspec: &Region, read: &Read) -> Option<ReadView> {
     let leaves = libspec.get_leaves_with_region_id(&read.primer_id);
     let primer_index = leaves
         .iter()
-        .position(|leaf| leaf.region_id == read.primer_id)
-        .ok_or_else(|| {
-            format!(
-                "primer_id '{}' not found in library '{}'",
-                read.primer_id, libspec.region_id
-            )
-        })?;
+        .position(|leaf| leaf.region_id == read.primer_id)?;
     let cuts = utils::project_regions_to_coordinates(leaves);
     let primer = &cuts[primer_index];
 
@@ -284,7 +299,7 @@ fn project_read(libspec: &Region, read: &Read) -> Result<ReadView, String> {
         (end - read.max_len, end)
     };
 
-    Ok(ReadView {
+    Some(ReadView {
         read_id: read.read_id.clone(),
         name: read.name.clone(),
         label: read.name.clone(),
@@ -386,7 +401,7 @@ fn lib_kit_rows(entries: Option<&Vec<LibKit>>, modality: &str) -> Vec<MetadataRo
         .unwrap_or_default()
 }
 
-fn escape_script_json(value: &str) -> String {
+pub(crate) fn escape_script_json(value: &str) -> String {
     value.replace("</", "<\\/")
 }
 

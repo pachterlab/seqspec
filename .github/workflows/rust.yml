@@ -19,3 +19,13 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the installed Python bindings
+        run: |
+          python -m pip install "maturin>=1.9,<2" pytest
+          maturin build --locked -i python
+          python -m pip install target/wheels/*.whl
+          python -I -c "import seqspec._core"
+          python -I -m pytest --import-mode=importlib -o addopts= tests/test_native.py

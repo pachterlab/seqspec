@@ -7,6 +7,7 @@ Reads to an existing draft specification.
 from __future__ import annotations
 
 import json
+import os
 from argparse import ArgumentParser, Namespace, RawTextHelpFormatter
 from pathlib import Path
 from typing import List, Optional
@@ -119,7 +120,8 @@ def validate_insert_args(args: Namespace):
 def load_resource_payload(resource: str):
     """Load inline JSON/YAML or a JSON/YAML file into a Python object."""
     resource_path = Path(resource)
-    if resource_path.exists():
+    # An inline payload may exceed the filesystem's maximum filename length.
+    if os.path.exists(resource_path):
         content = resource_path.read_text()
     else:
         content = resource
@@ -170,7 +172,8 @@ def seqspec_insert_reads(
     Converts each ``ReadInput`` to a ``Read`` and inserts them into the
     ``sequence_spec`` via ``Assay.insert_reads``. If ``after`` is provided, the
     reads are inserted immediately after the read with ID ``after``; otherwise,
-    they are inserted at the beginning.
+    they are inserted at the beginning. If the ID is not found, the reads
+    are appended.
 
     Args:
         spec: The ``Assay`` to modify. Mutated in place and returned.

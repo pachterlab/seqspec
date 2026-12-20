@@ -3,6 +3,7 @@ from typing import Iterable, List, Optional, Type, Union
 import yaml
 from pydantic import BaseModel, Field, PrivateAttr
 
+from seqspec import _native
 from seqspec.Read import Read, ReadInput
 from seqspec.Region import Region, RegionInput
 
@@ -276,9 +277,10 @@ Regions:
         print("\n", end="")
 
     def update_spec(self):
+        """Normalize Python metadata and update the existing library regions in place."""
+        core = _native.require("format", "update_regions")
         self.normalize_protocols_kits()
-        for r in self.library_spec:
-            r.update_attr()
+        core.update_regions(self.library_spec)
 
     def get_libspec(self, modality) -> Region:
         if modality not in self.modalities:
@@ -317,45 +319,16 @@ Regions:
     def insert_regions(
         self, regions: List[Region], modality: str, after: Optional[str] = None
     ) -> None:
-        if modality not in self.modalities:
-            raise ValueError(f"Modality '{modality}' not found.")
-        target_region = self.get_libspec(modality)
-        insert_idx = 0
-        if after:
-            for idx, r in enumerate(target_region.regions):
-                if r.region_id == after:
-                    insert_idx = idx + 1
-                    break
-            else:
-                raise ValueError(
-                    f"No region with id '{after}' found under modality '{modality}'"
-                )
-        for region in regions:
-            target_region.regions.insert(insert_idx, region)
-            insert_idx += 1
-        target_region.update_attr()
+        _native.require("insert", "insert_models").insert_models(
+            self, modality, regions, "region", after
+        )
 
     def insert_reads(
         self, reads: List[Read], modality: str, after: Optional[str] = None
     ) -> None:
-        if modality not in self.modalities:
-            raise ValueError(f"Modality '{modality}' not found.")
-
-        # Find insertion index
-        insert_idx = len(self.sequence_spec)
-        if after is not None:
-            for idx, read in enumerate(self.sequence_spec):
-                if read.read_id == after:
-                    insert_idx = idx + 1
-                    break
-        else:
-            insert_idx = 0
-
-        # Insert reads at the specified position
-        for read in reads:
-            read.modality = modality
-            self.sequence_spec.insert(insert_idx, read)
-            insert_idx += 1
+        _native.require("insert", "insert_models").insert_models(
+            self, modality, reads, "read", after
+        )
 
     def normalize_protocols_kits(self) -> None:
         """Normalize str-valued protocol/kit fields into lists of objects."""

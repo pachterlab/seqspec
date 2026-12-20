@@ -6,11 +6,11 @@ use crate::models::region_type::{
 };
 use crate::utils;
 use clap::Args;
-use jsonschema;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 #[derive(Debug, Args)]
 pub struct CheckArgs {
@@ -85,7 +85,7 @@ fn validate_check_args(args: &CheckArgs, remote_access: &RemoteAccess) {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ErrorObj {
     pub severity: String,
     pub error_type: String,
@@ -154,6 +154,7 @@ const STRUCTURAL_CHECK_TYPES: &[&str] = &[
     "check_sequence_types",
     "check_region_lengths",
     "check_sequence_lengths",
+    "check_read_lengths",
     "check_read_file_count",
     "check_region_against_subregion_length",
     "check_region_against_subregion_sequence",
@@ -170,12 +171,12 @@ fn filter_errors(errors: Vec<ErrorObj>, filter_type: &str) -> Vec<ErrorObj> {
     }
 
     let igvf_filters = vec![
-        ("check_schema", "'lib_struct'"),
-        ("check_schema", "'library_protocol'"),
-        ("check_schema", "'library_kit'"),
-        ("check_schema", "'sequence_protocol'"),
-        ("check_schema", "'sequence_kit'"),
-        ("check_schema", "'md5'"),
+        ("check_schema", "lib_struct"),
+        ("check_schema", "library_protocol"),
+        ("check_schema", "library_kit"),
+        ("check_schema", "sequence_protocol"),
+        ("check_schema", "sequence_kit"),
+        ("check_schema", "md5"),
     ];
     let igvf_onlist_skip_filters = {
         let mut v = igvf_filters.clone();
@@ -195,14 +196,12 @@ fn filter_errors(errors: Vec<ErrorObj>, filter_type: &str) -> Vec<ErrorObj> {
         .filter(|e| {
             !filters
                 .iter()
-                .any(|(t, o)| e.error_type == *t && e.error_object == *o)
+                .any(|(t, o)| e.error_type == *t && e.error_object.trim_matches('\'') == *o)
         })
         .collect()
 }
 
-/// Run all structural (non-filesystem) checks on a seqspec.
-/// This excludes check_schema, check_onlist_files_exist, and check_read_files_exist
-/// which require filesystem access or CARGO_MANIFEST_DIR.
+/// Run structural checks only, without schema validation or external resource checks.
 pub fn seqspec_check_structural(spec: &Assay) -> Vec<ErrorObj> {
     let errors: Vec<ErrorObj> = Vec::new();
     let idx = 0usize;
@@ -226,6 +225,7 @@ pub fn seqspec_check_structural(spec: &Assay) -> Vec<ErrorObj> {
     let errors = run!(check_sequence_types, errors);
     let errors = run!(check_region_lengths, errors);
     let errors = run!(check_sequence_lengths, errors);
+    let errors = run!(check_read_lengths, errors);
     let errors = run!(check_read_file_count, errors);
     let errors = run!(check_region_against_subregion_length, errors);
     let errors = run!(check_region_against_subregion_sequence, errors);
@@ -245,22 +245,32 @@ fn check(
     spec_base: Option<&Path>,
     remote_access: &RemoteAccess,
 ) -> anyhow::Result<Vec<ErrorObj>> {
-    let errors: Vec<ErrorObj> = Vec::new();
-    let idx = 0usize;
+    let mut errors = seqspec_check_without_external(spec);
+    errors.extend(check_resources(
+        spec,
+        spec_base,
+        |url| {
+            if url.is_empty() {
+                Ok(false)
+            } else {
+                remote_access.url_exists(url)
+            }
+        },
+        |name| name,
+    )?);
+    Ok(errors)
+}
 
-    // check_schema
-    let (e, _i) = check_schema(spec, errors, idx);
-    let mut errors = e;
-
-    // Structural checks
-    errors.extend(seqspec_check_structural(spec));
-
-    // Filesystem checks
-    let (e_on, _i_on) = check_onlist_files_exist(spec, errors, idx, spec_base, remote_access)?;
-    errors = e_on;
-    let (e_rf, _i_rf) = check_read_files_exist(spec, errors, idx, spec_base, remote_access)?;
-    errors = e_rf;
-
+/// Use the caller's transport so each frontend retains its authentication and error handling.
+pub(crate) fn check_resources<E>(
+    spec: &Assay,
+    spec_base: Option<&Path>,
+    exists: impl Fn(&str) -> Result<bool, E>,
+    gzip_label: fn(&str) -> &str,
+) -> Result<Vec<ErrorObj>, E> {
+    let (errors, idx) =
+        check_onlist_files_exist(spec, Vec::new(), 0, spec_base, &exists, gzip_label)?;
+    let (errors, _) = check_read_files_exist(spec, errors, idx, spec_base, &exists)?;
     Ok(errors)
 }
 
@@ -289,7 +299,7 @@ fn push_warning(errors: &mut Vec<ErrorObj>, idx: &mut usize, et: &str, msg: Stri
     push_diagnostic(errors, idx, "warning", et, msg, obj);
 }
 
-fn check_region_types(
+pub(crate) fn check_region_types(
     spec: &Assay,
     mut errors: Vec<ErrorObj>,
     mut idx: usize,
@@ -352,51 +362,67 @@ fn check_region_types(
     (errors, idx)
 }
 
-fn check_schema(spec: &Assay, mut errors: Vec<ErrorObj>, mut idx: usize) -> (Vec<ErrorObj>, usize) {
-    // Load schema from src/schema/seqspec.schema.json
-    let schema_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/schema/seqspec.schema.json");
-    let schema_str = std::fs::read_to_string(&schema_path).unwrap_or_else(|_| "{}".to_string());
-    let schema_json: serde_json::Value =
-        serde_json::from_str(&schema_str).unwrap_or(serde_json::json!({}));
+static SCHEMA: LazyLock<serde_json::Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("schema/seqspec.schema.json"))
+        .expect("bundled seqspec schema must be valid JSON")
+});
 
-    if let Ok(validator) = jsonschema::validator_for(&schema_json) {
-        let instance = serde_json::to_value(spec).unwrap_or(serde_json::json!({}));
-        for error in validator.iter_errors(&instance) {
-            // Convert instance path (JSON Pointer) to bracket notation like Python's
-            let pointer = format!("{}", error.instance_path);
-            let bracket_path = if pointer.is_empty() {
-                "spec".to_string()
-            } else {
-                let parts: String = pointer
-                    .trim_start_matches('/')
-                    .split('/')
-                    .map(|seg| {
-                        if seg.chars().all(|c| c.is_ascii_digit()) {
-                            format!("[{}]", seg)
-                        } else {
-                            format!("[\"{}\"]", seg)
-                        }
-                    })
-                    .collect();
-                format!("spec{}", parts)
-            };
-            let msg = format!("{} in {}", error, bracket_path);
-            let last_obj = if bracket_path == "spec" {
-                "spec".to_string()
-            } else {
-                // Extract last segment without brackets/quotes
-                let seg = bracket_path.rsplit('[').next().unwrap_or("spec");
-                seg.trim_end_matches(']').trim_matches('"').to_string()
-            };
-            errors.push(ErrorObj {
-                severity: "error".to_string(),
-                error_type: "check_schema".to_string(),
-                error_message: msg,
-                error_object: last_obj,
-            });
-            idx += 1;
+pub(crate) fn schema_errors(
+    instance: &serde_json::Value,
+) -> impl Iterator<Item = jsonschema::ValidationError<'_>> {
+    static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
+        jsonschema::validator_for(&SCHEMA).expect("invalid bundled seqspec schema")
+    });
+    VALIDATOR.iter_errors(instance).map(|mut error| {
+        // Compiled patterns expand \s into literal tabs and newlines. Report
+        // the original constraint, not the regex engine's internal form.
+        if let jsonschema::error::ValidationErrorKind::Pattern { pattern } = &mut error.kind {
+            if let Some(serde_json::Value::String(original)) =
+                SCHEMA.pointer(error.schema_path.as_str())
+            {
+                pattern.clone_from(original);
+            }
         }
+        error
+    })
+}
+
+fn check_schema(spec: &Assay, mut errors: Vec<ErrorObj>, mut idx: usize) -> (Vec<ErrorObj>, usize) {
+    let instance = serde_json::to_value(spec).expect("Assay must serialize as JSON");
+    for error in schema_errors(&instance) {
+        // Convert instance path (JSON Pointer) to bracket notation like Python's
+        let pointer = format!("{}", error.instance_path);
+        let bracket_path = if pointer.is_empty() {
+            "spec".to_string()
+        } else {
+            let parts: String = pointer
+                .trim_start_matches('/')
+                .split('/')
+                .map(|seg| {
+                    if seg.chars().all(|c| c.is_ascii_digit()) {
+                        format!("[{}]", seg)
+                    } else {
+                        format!("[\"{}\"]", seg)
+                    }
+                })
+                .collect();
+            format!("spec{}", parts)
+        };
+        let msg = format!("{} in {}", error, bracket_path);
+        let last_obj = if bracket_path == "spec" {
+            "spec".to_string()
+        } else {
+            // Extract last segment without brackets/quotes
+            let seg = bracket_path.rsplit('[').next().unwrap_or("spec");
+            seg.trim_end_matches(']').trim_matches('"').to_string()
+        };
+        errors.push(ErrorObj {
+            severity: "error".to_string(),
+            error_type: "check_schema".to_string(),
+            error_message: msg,
+            error_object: last_obj,
+        });
+        idx += 1;
     }
     (errors, idx)
 }
@@ -424,46 +450,42 @@ fn check_region_ids_modalities(
     mut errors: Vec<ErrorObj>,
     mut idx: usize,
 ) -> (Vec<ErrorObj>, usize) {
-    let modes: HashSet<String> = spec.modalities.iter().cloned().collect();
-    for r in &spec.library_spec {
-        if !modes.contains(&r.region_id) {
-            push_error(
-                &mut errors,
-                &mut idx,
-                "check_region_ids_modalities",
-                format!(
-                    "region_id '{}' of the first level of the spec does not correspond to a modality [{}]",
-                    r.region_id,
-                    spec.modalities.join(", ")
-                ),
-                "region",
-            );
-        }
+    let region_ids: Vec<_> = spec
+        .library_spec
+        .iter()
+        .map(|r| r.region_id.as_str())
+        .collect();
+    if region_ids != spec.modalities {
+        push_error(
+            &mut errors,
+            &mut idx,
+            "check_region_ids_modalities",
+            format!(
+                "Top-level region IDs {region_ids:?} must match modalities {:?} in order",
+                spec.modalities
+            ),
+            "region",
+        );
     }
     (errors, idx)
 }
 
-fn check_onlist_files_exist(
+fn check_onlist_files_exist<E>(
     spec: &Assay,
     mut errors: Vec<ErrorObj>,
     mut idx: usize,
     spec_base: Option<&Path>,
-    remote_access: &RemoteAccess,
-) -> anyhow::Result<(Vec<ErrorObj>, usize)> {
-    let mut onlists = Vec::new();
-    for m in &spec.modalities {
-        if let Some(lib) = spec.get_libspec(m) {
-            for r in lib.get_onlist_regions() {
-                if let Some(ol) = r.onlist {
-                    onlists.push(ol);
-                }
-            }
-        }
-    }
+    exists: &impl Fn(&str) -> Result<bool, E>,
+    gzip_label: fn(&str) -> &str,
+) -> Result<(Vec<ErrorObj>, usize), E> {
+    let onlists = spec
+        .library_spec
+        .iter()
+        .flat_map(Region::get_onlist_regions)
+        .filter_map(|region| region.onlist);
     for ol in onlists {
         match ol.urltype.as_str() {
             "local" => {
-                let mut candidates: Vec<PathBuf> = Vec::new();
                 let locator = match utils::local_onlist_locator(&ol) {
                     Ok(locator) => locator,
                     Err(err) => {
@@ -491,39 +513,26 @@ fn check_onlist_files_exist(
                     );
                     continue;
                 }
-                candidates.push(if let Some(base) = spec_base {
-                    if p.is_absolute() {
-                        p.clone()
+                let base = spec_base.unwrap_or_else(|| Path::new(""));
+                let compressed = locator.ends_with(".gz");
+                if !base.join(&p).exists()
+                    && (compressed || !base.join(format!("{locator}.gz")).exists())
+                {
+                    let name = if compressed {
+                        gzip_label(&ol.filename)
                     } else {
-                        base.join(&p)
-                    }
-                } else {
-                    p.clone()
-                });
-                // also try .gz variant
-                let gz = PathBuf::from(format!("{}.gz", locator));
-                candidates.push(if let Some(base) = spec_base {
-                    if gz.is_absolute() {
-                        gz.clone()
-                    } else {
-                        base.join(&gz)
-                    }
-                } else {
-                    gz.clone()
-                });
-                if !candidates.iter().any(|c| c.exists()) {
+                        &ol.filename
+                    };
                     push_error(
                         &mut errors,
                         &mut idx,
                         "check_onlist_files_exist",
-                        format!("{} does not exist", ol.filename),
+                        format!("{name} does not exist"),
                         "onlist",
                     );
                 }
             }
-            "http" | "https" | "ftp"
-                if ol.url.is_empty() || !remote_access.url_exists(&ol.url)? =>
-            {
+            "http" | "https" | "ftp" if !exists(&ol.url)? => {
                 push_error(
                     &mut errors,
                     &mut idx,
@@ -558,13 +567,13 @@ fn check_unique_read_ids(
     (errors, idx)
 }
 
-fn check_read_files_exist(
+fn check_read_files_exist<E>(
     spec: &Assay,
     mut errors: Vec<ErrorObj>,
     mut idx: usize,
     spec_base: Option<&Path>,
-    remote_access: &RemoteAccess,
-) -> anyhow::Result<(Vec<ErrorObj>, usize)> {
+    exists: &impl Fn(&str) -> Result<bool, E>,
+) -> Result<(Vec<ErrorObj>, usize), E> {
     for read in &spec.sequence_spec {
         for f in &read.files {
             match f.urltype.as_str() {
@@ -615,9 +624,7 @@ fn check_read_files_exist(
                         );
                     }
                 }
-                "http" | "https" | "ftp"
-                    if f.url.is_empty() || !remote_access.url_exists(&f.url)? =>
-                {
+                "http" | "https" | "ftp" if !exists(&f.url)? => {
                     push_error(
                         &mut errors,
                         &mut idx,
@@ -662,23 +669,20 @@ fn check_unique_region_ids(
     mut errors: Vec<ErrorObj>,
     mut idx: usize,
 ) -> (Vec<ErrorObj>, usize) {
-    let modes = &spec.modalities;
     let mut rids: HashSet<String> = HashSet::new();
-    for m in modes {
-        if let Some(lib) = spec.get_libspec(m) {
-            for r in lib.get_leaves() {
-                if !rids.insert(r.region_id.clone()) {
-                    push_error(
-                        &mut errors,
-                        &mut idx,
-                        "check_unique_region_ids",
-                        format!(
-                            "region_id '{}' is not unique across all regions",
-                            r.region_id
-                        ),
-                        "region",
-                    );
-                }
+    for lib in &spec.library_spec {
+        for r in lib.get_leaves() {
+            if !rids.insert(r.region_id.clone()) {
+                push_error(
+                    &mut errors,
+                    &mut idx,
+                    "check_unique_region_ids",
+                    format!(
+                        "region_id '{}' is not unique across all regions",
+                        r.region_id
+                    ),
+                    "region",
+                );
             }
         }
     }
@@ -713,24 +717,18 @@ fn check_primer_ids_in_region_ids(
     mut errors: Vec<ErrorObj>,
     mut idx: usize,
 ) -> (Vec<ErrorObj>, usize) {
-    let modes = &spec.modalities;
-    let mut rids: HashSet<String> = HashSet::new();
-    for m in modes {
-        if let Some(lib) = spec.get_libspec(m) {
-            for r in lib.get_leaves() {
-                rids.insert(r.region_id);
-            }
-        }
-    }
     for read in &spec.sequence_spec {
-        if !rids.contains(&read.primer_id) {
+        let Some(lib) = spec.get_libspec(&read.modality) else {
+            continue;
+        };
+        if lib.get_region_by_id(&read.primer_id).is_empty() {
             push_error(
                 &mut errors,
                 &mut idx,
                 "check_primer_ids_in_region_ids",
                 format!(
-                    "'{}' primer_id '{}' does not exist in the library_spec",
-                    read.read_id, read.primer_id
+                    "'{}' primer_id '{}' does not exist in the library_spec for '{}'",
+                    read.read_id, read.primer_id, read.modality
                 ),
                 "read",
             );
@@ -821,9 +819,8 @@ fn check_sequence_types(
             );
         }
         if r.sequence_type == "random" {
-            let all_x = r.sequence.chars().all(|c| c == 'X');
-            let len_ok = (r.min_len as usize) <= r.sequence.len()
-                && r.sequence.len() <= (r.max_len as usize);
+            let all_x = !r.sequence.is_empty() && r.sequence.chars().all(|c| c == 'X');
+            let len_ok = (r.min_len..=r.max_len).contains(&(r.sequence.chars().count() as i64));
             if !(all_x && len_ok) {
                 push_error(
                     errors,
@@ -837,14 +834,24 @@ fn check_sequence_types(
                 );
             }
         }
+        if r.sequence_type == "onlist" && r.onlist.is_none() {
+            push_error(
+                errors,
+                idx,
+                "check_sequence_types",
+                format!(
+                    "'{}' sequence_type is 'onlist' and does not have an onlist object",
+                    r.region_id
+                ),
+                "region",
+            );
+        }
         for c in &r.regions {
             recurse(c, errors, idx);
         }
     }
-    for m in &spec.modalities {
-        if let Some(lib) = spec.get_libspec(m) {
-            recurse(&lib, &mut errors, &mut idx);
-        }
+    for lib in &spec.library_spec {
+        recurse(lib, &mut errors, &mut idx);
     }
     (errors, idx)
 }
@@ -868,10 +875,8 @@ fn check_region_lengths(
             );
         }
     }
-    for m in &spec.modalities {
-        if let Some(lib) = spec.get_libspec(m) {
-            recurse(&lib, &mut errors, &mut idx);
-        }
+    for lib in &spec.library_spec {
+        recurse(lib, &mut errors, &mut idx);
     }
     (errors, idx)
 }
@@ -886,8 +891,8 @@ fn check_sequence_lengths(
             recurse(c, errors, idx);
         }
         if !r.sequence.is_empty() {
-            let l = r.sequence.len();
-            if !((r.min_len as usize) <= l && l <= (r.max_len as usize)) {
+            let l = r.sequence.chars().count() as i64;
+            if !(r.min_len..=r.max_len).contains(&l) {
                 push_error(
                     errors,
                     idx,
@@ -901,9 +906,26 @@ fn check_sequence_lengths(
             }
         }
     }
-    for m in &spec.modalities {
-        if let Some(lib) = spec.get_libspec(m) {
-            recurse(&lib, &mut errors, &mut idx);
+    for lib in &spec.library_spec {
+        recurse(lib, &mut errors, &mut idx);
+    }
+    (errors, idx)
+}
+
+fn check_read_lengths(
+    spec: &Assay,
+    mut errors: Vec<ErrorObj>,
+    mut idx: usize,
+) -> (Vec<ErrorObj>, usize) {
+    for read in &spec.sequence_spec {
+        if read.max_len < read.min_len {
+            push_error(
+                &mut errors,
+                &mut idx,
+                "check_read_lengths",
+                format!("Read '{}' max_len is less than min_len", read.read_id),
+                "read",
+            );
         }
     }
     (errors, idx)
@@ -954,10 +976,8 @@ fn check_region_against_subregion_length(
             }
         }
     }
-    for m in &spec.modalities {
-        if let Some(lib) = spec.get_libspec(m) {
-            recurse(&lib, &mut errors, &mut idx);
-        }
+    for lib in &spec.library_spec {
+        recurse(lib, &mut errors, &mut idx);
     }
     (errors, idx)
 }
@@ -987,10 +1007,8 @@ fn check_region_against_subregion_sequence(
             }
         }
     }
-    for m in &spec.modalities {
-        if let Some(lib) = spec.get_libspec(m) {
-            recurse(&lib, &mut errors, &mut idx);
-        }
+    for lib in &spec.library_spec {
+        recurse(lib, &mut errors, &mut idx);
     }
     (errors, idx)
 }
@@ -1140,6 +1158,61 @@ mod tests {
             localize_onlists(region);
         }
         spec
+    }
+
+    #[test]
+    fn check_reports_date_pattern_without_embedded_newlines() {
+        let mut spec = dogma_spec();
+        spec.date = "2016-08-01".into();
+        let diagnostics = seqspec_check_without_external(&spec);
+        let date = diagnostics
+            .iter()
+            .find(|d| d.error_object == "date")
+            .unwrap();
+        assert_eq!(date.error_message.lines().count(), 1);
+        assert!(date
+            .error_message
+            .contains(SCHEMA["properties"]["date"]["pattern"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn check_onlist_without_object_even_if_library_label_is_wrong() {
+        let mut spec = dogma_spec();
+        let library = &mut spec.library_spec[0];
+        library.region_id = "wrong_label".into();
+        let barcode = library
+            .regions
+            .iter_mut()
+            .find(|r| r.onlist.is_some())
+            .unwrap();
+        let id = barcode.region_id.clone();
+        barcode.onlist = None;
+        let diagnostics = seqspec_check_structural(&spec);
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.error_type == "check_region_ids_modalities"));
+        assert!(diagnostics.iter().any(|d| {
+            d.error_type == "check_sequence_types"
+                && d.error_message
+                    == format!(
+                        "'{id}' sequence_type is 'onlist' and does not have an onlist object"
+                    )
+        }));
+    }
+
+    #[test]
+    fn check_empty_random_sequence_is_not_an_all_x_sequence() {
+        let mut spec = dogma_spec();
+        let region = spec.library_spec[0]
+            .regions
+            .iter_mut()
+            .find(|r| r.sequence_type == "random")
+            .unwrap();
+        region.sequence.clear();
+        region.min_len = 0;
+        assert!(seqspec_check_structural(&spec).iter().any(|d| {
+            d.error_type == "check_sequence_types" && d.error_message.contains("not all X's")
+        }));
     }
 
     #[test]
@@ -1299,6 +1372,16 @@ mod tests {
         assert_eq!(e.error_type, "test_check");
         assert_eq!(e.error_message, "something went wrong");
         assert_eq!(e.error_object, "region");
+    }
+
+    #[test]
+    fn igvf_filter_matches_schema_field_names() {
+        let mut spec = load_spec(&PathBuf::from("tests/fixtures/spec.yaml"));
+        spec.sequence_spec[0].files[0].md5.clear();
+        let errors = seqspec_check_without_external(&spec);
+        let is_md5 = |e: &ErrorObj| e.error_type == "check_schema" && e.error_object == "md5";
+        assert!(errors.iter().any(is_md5));
+        assert!(!filter_errors(errors, "igvf").iter().any(is_md5));
     }
 
     #[test]

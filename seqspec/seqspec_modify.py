@@ -9,6 +9,7 @@ from enum import Enum
 from pathlib import Path
 from typing import List
 
+from seqspec import _native
 from seqspec.Assay import (
     Assay,
     AssayInput,
@@ -216,115 +217,46 @@ def seqspec_modify(
         Selector.LIBPROTOCOL: load_libprotocols,
         Selector.ASSAY: load_assays,
     }
-    UPDATERS = {
-        Selector.READ: seqspec_modify_read,
-        Selector.REGION: seqspec_modify_region,
-        Selector.FILE: seqspec_modify_files,
-        Selector.SEQKIT: seqspec_modify_seqkit,
-        Selector.SEQPROTOCOL: seqspec_modify_seqprotocol,
-        Selector.LIBKIT: seqspec_modify_libkit,
-        Selector.LIBPROTOCOL: seqspec_modify_libprotocol,
-        Selector.ASSAY: seqspec_modify_assay,
-    }
-
-    selector_enum = selector if isinstance(selector, Selector) else Selector(selector)
-    loader = LOADERS.get(selector_enum)
-    updater = UPDATERS.get(selector_enum)
-    if loader is None or updater is None:
-        return spec
-
-    loaded_inputs = loader(keys)
-    mod_spec: Assay = updater(spec, modality, loaded_inputs)  # type: ignore[arg-type]
-    return mod_spec
+    kind = Selector(selector)
+    return _native.require("modify", "modify_assay").modify_assay(
+        spec, modality, LOADERS[kind](keys), kind.value
+    )
 
 
 def seqspec_modify_read(
     spec: Assay, modality: str, new_reads: List[ReadInput]
 ) -> Assay:
     """Modify read properties in spec using ``ReadInput`` objects."""
-    reads = spec.get_seqspec(modality)
-    for patch in new_reads:
-        read_id = getattr(patch, "read_id", None)
-        if not read_id:
-            continue
-        for read in reads:
-            if read.read_id == read_id:
-                files_value = None
-                if "files" in patch.model_fields_set and patch.files is not None:
-                    files_value = [f.to_file() for f in patch.files]
-                read.update_read_by_id(
-                    read_id=patch.read_id,
-                    name=patch.name,
-                    modality=patch.modality,
-                    primer_id=patch.primer_id,
-                    min_len=patch.min_len,
-                    max_len=patch.max_len,
-                    strand=patch.strand,
-                    files=files_value,
-                )
-                break
-    return spec
+    return _native.require("modify", "modify_assay").modify_assay(
+        spec, modality, new_reads, "read"
+    )
 
 
 def seqspec_modify_region(
     spec: Assay, modality: str, new_regions: List[RegionInput]
 ) -> Assay:
     """Modify region properties in spec using ``RegionInput`` objects."""
-    libspec = spec.get_libspec(modality)
-    for patch in new_regions:
-        region_id = getattr(patch, "region_id", None)
-        if not region_id:
-            continue
-        libspec.update_region_by_id(
-            target_region_id=region_id,
-            region_id=patch.region_id,
-            region_type=patch.region_type,
-            name=patch.name,
-            sequence_type=patch.sequence_type,
-            sequence=patch.sequence,
-            min_len=patch.min_len,
-            max_len=patch.max_len,
-        )
-    return spec.model_copy()
+    return _native.require("modify", "modify_assay").modify_assay(
+        spec, modality, new_regions, "region"
+    )
 
 
 def seqspec_modify_files(
     spec: Assay, modality: str, new_files: List[FileInput]
 ) -> Assay:
     """Modify file properties in spec using ``FileInput`` objects."""
-    reads = spec.get_seqspec(modality)
-    for patch in new_files:
-        file_id = getattr(patch, "file_id", None)
-        if not file_id:
-            continue
-        for read in reads:
-            for file in read.files:
-                if file.file_id == file_id:
-                    for field in patch.model_fields_set:
-                        value = getattr(patch, field)
-                        if value is not None:
-                            setattr(file, field, value)
-                    break
-    return spec
+    return _native.require("modify", "modify_assay").modify_assay(
+        spec, modality, new_files, "file"
+    )
 
 
 def seqspec_modify_seqkit(
     spec: Assay, modality: str, new_seqkits: List[SeqKitInput]
 ) -> Assay:
     """Modify sequence kit properties in spec using ``SeqKitInput`` objects."""
-    if isinstance(spec.sequence_kit, list):
-        for patch in new_seqkits:
-            kit_id = getattr(patch, "kit_id", None)
-            if not kit_id:
-                continue
-            for seqkit in spec.sequence_kit:
-                if seqkit.kit_id == kit_id:
-                    for field in patch.model_fields_set:
-                        value = getattr(patch, field)
-                        if value is not None and hasattr(seqkit, field):
-                            setattr(seqkit, field, value)
-                    break
-    return spec
+    return _native.require("modify", "modify_assay").modify_assay(
+        spec, modality, new_seqkits, "seqkit"
+    )
 
 
 def seqspec_modify_seqprotocol(
@@ -333,38 +265,18 @@ def seqspec_modify_seqprotocol(
     new_seqprotocols: List[SeqProtocolInput],
 ) -> Assay:
     """Modify sequence protocol properties using ``SeqProtocolInput`` objects."""
-    if isinstance(spec.sequence_protocol, list):
-        for patch in new_seqprotocols:
-            protocol_id = getattr(patch, "protocol_id", None)
-            if not protocol_id:
-                continue
-            for seqprotocol in spec.sequence_protocol:
-                if seqprotocol.protocol_id == protocol_id:
-                    for field in patch.model_fields_set:
-                        value = getattr(patch, field)
-                        if value is not None and hasattr(seqprotocol, field):
-                            setattr(seqprotocol, field, value)
-                    break
-    return spec
+    return _native.require("modify", "modify_assay").modify_assay(
+        spec, modality, new_seqprotocols, "seqprotocol"
+    )
 
 
 def seqspec_modify_libkit(
     spec: Assay, modality: str, new_libkits: List[LibKitInput]
 ) -> Assay:
     """Modify library kit properties in spec using ``LibKitInput`` objects."""
-    if isinstance(spec.library_kit, list):
-        for patch in new_libkits:
-            kit_id = getattr(patch, "kit_id", None)
-            if not kit_id:
-                continue
-            for libkit in spec.library_kit:
-                if libkit.kit_id == kit_id:
-                    for field in patch.model_fields_set:
-                        value = getattr(patch, field)
-                        if value is not None and hasattr(libkit, field):
-                            setattr(libkit, field, value)
-                    break
-    return spec
+    return _native.require("modify", "modify_assay").modify_assay(
+        spec, modality, new_libkits, "libkit"
+    )
 
 
 def seqspec_modify_libprotocol(
@@ -373,31 +285,15 @@ def seqspec_modify_libprotocol(
     new_libprotocols: List[LibProtocolInput],
 ) -> Assay:
     """Modify library protocol properties using ``LibProtocolInput`` objects."""
-    if isinstance(spec.library_protocol, list):
-        for patch in new_libprotocols:
-            protocol_id = getattr(patch, "protocol_id", None)
-            if not protocol_id:
-                continue
-            for libprotocol in spec.library_protocol:
-                if libprotocol.protocol_id == protocol_id:
-                    for field in patch.model_fields_set:
-                        value = getattr(patch, field)
-                        if value is not None and hasattr(libprotocol, field):
-                            setattr(libprotocol, field, value)
-                    break
-    return spec
+    return _native.require("modify", "modify_assay").modify_assay(
+        spec, modality, new_libprotocols, "libprotocol"
+    )
 
 
 def seqspec_modify_assay(
     spec: Assay, modality: str, new_assay_data: List[AssayInput]
 ) -> Assay:
     """Modify assay properties using ``AssayInput`` objects."""
-    for patch in new_assay_data:
-        assay_id = getattr(patch, "assay_id", None)
-        if not assay_id or assay_id != spec.assay_id:
-            continue
-        for field in patch.model_fields_set:
-            value = getattr(patch, field)
-            if value is not None and hasattr(spec, field):
-                setattr(spec, field, value)
-    return spec
+    return _native.require("modify", "modify_assay").modify_assay(
+        spec, modality, new_assay_data, "assay"
+    )

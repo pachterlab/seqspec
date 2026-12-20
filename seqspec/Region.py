@@ -3,6 +3,7 @@ from typing import List, Optional, Set, Union
 
 from pydantic import BaseModel, Field
 
+from seqspec import _native
 from seqspec.region_type import (
     RegionType,  # noqa: F401 - re-exported for existing user imports
     RegionTypeValue,
@@ -161,15 +162,8 @@ class Region(BaseModel):
         return (min_l, max_l)
 
     def update_attr(self):
-        if self.regions:
-            for r in self.regions:
-                r.update_attr()
-        self.sequence = self.get_sequence()
-        self.min_len, self.max_len = self.get_len()
-        if self.sequence_type == "random":
-            self.sequence = "X" * self.min_len
-        elif self.sequence_type == "onlist":
-            self.sequence = "N" * self.min_len
+        """Recompute lengths and sequences in place, including child regions."""
+        _native.require("format", "update_regions").update_regions([self])
 
     def get_region_by_id(
         self, region_id: str, found: Optional[List["Region"]] = None

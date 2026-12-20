@@ -47,6 +47,18 @@ def cli(request, tmp_path):
     return run
 
 
+def test_file_rejects_invalid_output_requests(cli):
+    source = ROOT / "tests/fixtures/spec.yaml"
+    for args, expected in [
+        (["-k", "all", "-f", "paired"], "valid only with key"),
+        (["-s", "region-type"], "requires --ids"),
+    ]:
+        result = cli("file", "-m", "rna", *args, str(source))
+        assert result.returncode != 0
+        assert expected in result.stderr
+        assert not result.stdout
+
+
 def spec_file(tmp_path, types):
     source = ROOT / "tests/fixtures/onlist_issue_68"
     document = yaml.safe_load((source / "spec.yaml").read_text())

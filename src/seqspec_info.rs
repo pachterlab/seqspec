@@ -4,10 +4,10 @@ use crate::models::read::Read;
 use crate::models::region::Region;
 use crate::utils;
 use clap::Args;
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use indexmap::IndexMap;
+use serde::Serialize;
+use serde_yaml::Value;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Debug, Args)]
@@ -53,14 +53,20 @@ pub fn run_info(args: &InfoArgs) {
         std::process::exit(1);
     });
 
-    let info = seqspec_info(&spec, &args.key);
-    let result = format_info(&spec, info, &args.key, &args.format);
-
+    let mut result = render_info(&spec, &args.key, &args.format).unwrap_or_else(|err| {
+        eprintln!("Cannot get info: {err}");
+        std::process::exit(1);
+    });
     if let Some(out) = &args.output {
-        let mut f = fs::File::create(out).unwrap();
-        writeln!(f, "{}", result).unwrap();
+        if args.format == "tab" {
+            result.push('\n');
+        }
+        if let Err(err) = fs::write(out, result) {
+            eprintln!("Cannot write info to '{}': {err}", out.display());
+            std::process::exit(1);
+        }
     } else {
-        println!("{}", result);
+        println!("{result}");
     }
 }
 
@@ -77,199 +83,244 @@ fn validate_info_args(args: &InfoArgs, remote_access: &RemoteAccess) {
     }
 }
 
-// ---------------- Core info ----------------
+// The CLI needs leaf values. Python uses paths to call model_dump on the
+// original leaf models, retaining their RegionType and SequenceType values.
+pub(crate) fn library_groups<T>(
+    spec: &Assay,
+    mut project: impl FnMut(&Region, &[usize]) -> T,
+) -> Result<IndexMap<String, Vec<T>>, String> {
+    let mut groups = IndexMap::new();
+    for modality in &spec.modalities {
+        let root = spec.library_index(modality)?;
+        let mut leaves = Vec::new();
+        spec.library_spec[root].visit(&mut vec![root], &mut |region, path| {
+            if region.regions.is_empty() {
+                leaves.push(project(region, path));
+            }
+        });
+        groups.insert(modality.clone(), leaves);
+    }
+    Ok(groups)
+}
 
-#[derive(Clone)]
+pub(crate) const NON_META: [&str; 3] = ["modalities", "sequence_spec", "library_spec"];
+
+#[derive(Serialize)]
+#[serde(untagged)]
 enum InfoData {
     Modalities(Vec<String>),
     Meta(Value),
     SequenceSpec(Vec<Read>),
-    LibrarySpec(BTreeMap<String, Vec<Region>>),
+    LibrarySpec(IndexMap<String, Vec<Region>>),
 }
 
-fn seqspec_info(spec: &Assay, key: &str) -> InfoData {
+fn seqspec_info(spec: &Assay, key: &str) -> Result<InfoData, String> {
     match key {
-        "modalities" => InfoData::Modalities(spec.list_modalities()),
-        "meta" => InfoData::Meta(seqspec_info_meta(spec)),
-        "sequence_spec" => InfoData::SequenceSpec(spec.sequence_spec.clone()),
-        "library_spec" => InfoData::LibrarySpec(seqspec_info_library_spec(spec)),
-        _ => panic!("Unsupported info key: {}", key),
+        "modalities" => Ok(InfoData::Modalities(spec.list_modalities())),
+        "meta" => {
+            // YAML mappings retain field order, including nested protocol/kit records.
+            let mut data = serde_yaml::to_value(spec).map_err(|err| err.to_string())?;
+            let fields = data.as_mapping_mut().ok_or("Expected an assay mapping")?;
+            for field in NON_META {
+                fields.shift_remove(field);
+            }
+            // The compatibility loader represents omitted lists as None.
+            for field in [
+                "sequence_protocol",
+                "sequence_kit",
+                "library_protocol",
+                "library_kit",
+            ] {
+                if fields[field].is_null() {
+                    fields[field] = Value::Sequence(Vec::new());
+                }
+            }
+            Ok(InfoData::Meta(data))
+        }
+        "sequence_spec" => Ok(InfoData::SequenceSpec(spec.sequence_spec.clone())),
+        "library_spec" => library_groups(spec, |r, _| r.clone()).map(InfoData::LibrarySpec),
+        _ => Err(format!("Unsupported info key: {key}")),
     }
 }
 
-fn seqspec_info_meta(spec: &Assay) -> Value {
-    // preserve a logical, stable order of fields similar to Python's model_dump
-    let mut m = serde_json::Map::new();
-    if let Some(v) = &spec.seqspec_version {
-        m.insert("seqspec_version".to_string(), json!(v));
-    }
-    m.insert("assay_id".to_string(), json!(spec.assay_id));
-    m.insert("name".to_string(), json!(spec.name));
-    m.insert("doi".to_string(), json!(spec.doi));
-    m.insert("date".to_string(), json!(spec.date));
-    m.insert("description".to_string(), json!(spec.description));
-    m.insert("lib_struct".to_string(), json!(spec.lib_struct));
-    if let Some(v) = &spec.library_kit {
-        m.insert("library_kit".to_string(), json!(v));
-    }
-    if let Some(v) = &spec.library_protocol {
-        m.insert("library_protocol".to_string(), json!(v));
-    }
-    if let Some(v) = &spec.sequence_kit {
-        m.insert("sequence_kit".to_string(), json!(v));
-    }
-    if let Some(v) = &spec.sequence_protocol {
-        m.insert("sequence_protocol".to_string(), json!(v));
-    }
-    Value::Object(m)
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum InfoError {
+    #[error("Missing info field: {0}")]
+    Missing(&'static str),
+    #[error("Expected {0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
 }
 
-fn seqspec_info_library_spec(spec: &Assay) -> BTreeMap<String, Vec<Region>> {
-    let mut result: BTreeMap<String, Vec<Region>> = BTreeMap::new();
-    for m in spec.list_modalities() {
-        if let Some(libspec) = spec.get_libspec(&m) {
-            let leaves = libspec.get_leaves();
-            result.insert(m, leaves);
+fn field<'a>(record: &'a Value, name: &'static str) -> Result<&'a Value, InfoError> {
+    record.get(name).ok_or(InfoError::Missing(name))
+}
+
+fn items(value: &Value) -> Result<&[Value], InfoError> {
+    value
+        .as_sequence()
+        .map(Vec::as_slice)
+        .ok_or(InfoError::Invalid("a list"))
+}
+
+fn fields(value: &Value) -> Result<&serde_yaml::Mapping, InfoError> {
+    value.as_mapping().ok_or(InfoError::Invalid("a dictionary"))
+}
+
+// Strings in tab fields are literal. Inside protocol and kit lists Python
+// wraps them in quotes, escaping the chosen quote and control characters.
+fn quoted(text: &str) -> String {
+    use std::fmt::Write;
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+    let q = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::from(q);
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c == q || c == '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c != ' '
+                && matches!(
+                    c.general_category_group(),
+                    GeneralCategoryGroup::Separator | GeneralCategoryGroup::Other
+                ) =>
+            {
+                match c as u32 {
+                    n @ 0..=0xff => write!(out, "\\x{n:02x}"),
+                    n @ 0x100..=0xffff => write!(out, "\\u{n:04x}"),
+                    n => write!(out, "\\U{n:08x}"),
+                }
+                .unwrap();
+            }
+            _ => out.push(c),
         }
     }
-    result
+    out.push(q);
+    out
 }
 
-// ---------------- Formatting ----------------
-
-fn format_info(_spec: &Assay, info: InfoData, key: &str, fmt: &str) -> String {
-    match (key, fmt) {
-        ("modalities", "tab") => format_modalities_tab(&info),
-        ("modalities", "json") => format_modalities_json(&info),
-        ("meta", "tab") => format_meta_tab(&info),
-        ("meta", "json") => format_meta_json(&info),
-        ("sequence_spec", "tab") => format_sequence_spec_tab(&info),
-        ("sequence_spec", "json") => format_sequence_spec_json(&info),
-        ("library_spec", "tab") => format_library_spec_tab(&info),
-        ("library_spec", "json") => format_library_spec_json(&info),
-        _ => String::new(),
+fn cell(v: &Value) -> String {
+    fn repr(value: &Value) -> String {
+        match value {
+            Value::String(s) => quoted(s),
+            other => cell(other),
+        }
+    }
+    match v {
+        Value::Null => "None".into(),
+        Value::String(s) => s.clone(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Number(n) => n.to_string(),
+        Value::Sequence(values) => format!(
+            "[{}]",
+            values.iter().map(repr).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Mapping(values) => {
+            let pairs = values
+                .iter()
+                .map(|(k, v)| format!("{}: {}", repr(k), repr(v)));
+            format!("{{{}}}", pairs.collect::<Vec<_>>().join(", "))
+        }
+        Value::Tagged(t) => cell(&t.value),
     }
 }
 
-fn format_modalities_tab(info: &InfoData) -> String {
-    if let InfoData::Modalities(v) = info {
-        v.join("\t")
+fn format_read(read: &Value) -> Result<String, InfoError> {
+    let files = field(read, "files")?;
+    let ids = if files.is_null() {
+        Vec::new()
     } else {
-        String::new()
-    }
-}
-fn format_modalities_json(info: &InfoData) -> String {
-    if let InfoData::Modalities(v) = info {
-        serde_json::to_string_pretty(v).unwrap()
-    } else {
-        String::new()
-    }
+        items(files)?
+            .iter()
+            .map(|file| field(file, "file_id").map(cell))
+            .collect::<Result<_, _>>()?
+    };
+    let mut row = [
+        "modality",
+        "read_id",
+        "strand",
+        "min_len",
+        "max_len",
+        "primer_id",
+        "name",
+    ]
+    .into_iter()
+    .map(|key| field(read, key).map(cell))
+    .collect::<Result<Vec<_>, _>>()?;
+    row.push(ids.join(","));
+    Ok(row.join("\t"))
 }
 
-fn format_meta_tab(info: &InfoData) -> String {
-    if let InfoData::Meta(v) = info {
-        let obj = v.as_object().unwrap();
-        let mut vals: Vec<String> = Vec::new();
-        for k in [
-            "seqspec_version",
-            "assay_id",
-            "name",
-            "doi",
-            "date",
-            "description",
-            "lib_struct",
-            "library_kit",
-            "library_protocol",
-            "sequence_kit",
-            "sequence_protocol",
-        ] {
-            if let Some(val) = obj.get(k) {
-                vals.push(if val.is_null() {
-                    String::new()
-                } else {
-                    val.to_string().trim_matches('"').to_string()
-                });
+fn format_leaf(modality: &Value, region: &Value) -> Result<String, InfoError> {
+    let onlist = field(region, "onlist")?;
+    let file = if onlist.is_null() || onlist.as_mapping().is_some_and(|m| m.is_empty()) {
+        "None".to_string()
+    } else {
+        cell(field(onlist, "filename")?)
+    };
+    let region_type = match field(region, "region_type")? {
+        Value::Sequence(types) => types.iter().map(cell).collect::<Vec<_>>().join("+"),
+        value => cell(value),
+    };
+    let mut row = vec![
+        cell(modality),
+        cell(field(region, "region_id")?),
+        region_type,
+    ];
+    for key in ["name", "sequence_type", "sequence", "min_len", "max_len"] {
+        row.push(cell(field(region, key)?));
+    }
+    row.push(file);
+    Ok(row.join("\t"))
+}
+
+pub(crate) fn format_info(data: &Value, key: &str, fmt: &str) -> Result<String, InfoError> {
+    match fmt {
+        "json" => return Ok(utils::pretty_json(data)?),
+        "tab" => {}
+        _ => return Ok(String::new()),
+    }
+    let mut lines = Vec::new();
+    match key {
+        "modalities" => return Ok(items(data)?.iter().map(cell).collect::<Vec<_>>().join("\t")),
+        "meta" => {
+            return Ok(fields(data)?
+                .values()
+                .map(cell)
+                .collect::<Vec<_>>()
+                .join("\t"))
+        }
+        "sequence_spec" => {
+            for read in items(data)? {
+                lines.push(format_read(read)?);
             }
         }
-        vals.join("\t")
-    } else {
-        String::new()
-    }
-}
-fn format_meta_json(info: &InfoData) -> String {
-    if let InfoData::Meta(v) = info {
-        serde_json::to_string_pretty(v).unwrap()
-    } else {
-        String::new()
-    }
-}
-
-fn format_sequence_spec_tab(info: &InfoData) -> String {
-    if let InfoData::SequenceSpec(reads) = info {
-        let mut lines: Vec<String> = Vec::new();
-        for r in reads {
-            let files = if r.files.is_empty() {
-                String::new()
-            } else {
-                r.files
-                    .iter()
-                    .map(|f| f.file_id.clone())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            };
-            lines.push(format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                r.modality, r.read_id, r.strand, r.min_len, r.max_len, r.primer_id, r.name, files
-            ));
-        }
-        lines.join("\n")
-    } else {
-        String::new()
-    }
-}
-fn format_sequence_spec_json(info: &InfoData) -> String {
-    if let InfoData::SequenceSpec(reads) = info {
-        serde_json::to_string_pretty(reads).unwrap()
-    } else {
-        String::new()
-    }
-}
-
-fn format_library_spec_tab(info: &InfoData) -> String {
-    if let InfoData::LibrarySpec(map) = info {
-        let mut lines: Vec<String> = Vec::new();
-        for (modality, regions) in map {
-            for r in regions {
-                let file = r
-                    .onlist
-                    .as_ref()
-                    .map(|o| o.filename.clone())
-                    .unwrap_or_else(|| "None".to_string());
-                lines.push(format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    modality,
-                    r.region_id,
-                    r.region_type,
-                    r.name,
-                    r.sequence_type,
-                    r.sequence,
-                    r.min_len,
-                    r.max_len,
-                    file
-                ));
+        "library_spec" => {
+            for (modality, regions) in fields(data)? {
+                for region in items(regions)? {
+                    lines.push(format_leaf(modality, region)?);
+                }
             }
         }
-        lines.join("\n")
-    } else {
-        String::new()
+        _ => return Err(InfoError::Invalid("a valid info key")),
     }
+    Ok(lines.join("\n"))
 }
-fn format_library_spec_json(info: &InfoData) -> String {
-    if let InfoData::LibrarySpec(map) = info {
-        serde_json::to_string_pretty(map).unwrap()
-    } else {
-        String::new()
-    }
+
+fn render_info(spec: &Assay, key: &str, fmt: &str) -> Result<String, String> {
+    let info = seqspec_info(spec, key)?;
+    let data = serde_yaml::to_value(info).map_err(|err| err.to_string())?;
+    format_info(&data, key, fmt).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -282,9 +333,18 @@ mod tests {
     }
 
     #[test]
+    fn invalid_library_fails_instead_of_omitting_a_modality() {
+        let mut spec = dogma_spec();
+        spec.library_spec.reverse();
+        let err = render_info(&spec, "library_spec", "tab").unwrap_err();
+        assert!(err.contains("does not correspond to modality 'protein'"));
+        assert!(render_info(&spec, "sequence_spec", "tab").is_ok());
+    }
+
+    #[test]
     fn test_info_modalities() {
         let spec = dogma_spec();
-        let info = seqspec_info(&spec, "modalities");
+        let info = seqspec_info(&spec, "modalities").unwrap();
         if let InfoData::Modalities(v) = info {
             assert!(v.contains(&"rna".to_string()));
             assert!(v.contains(&"atac".to_string()));
@@ -297,9 +357,9 @@ mod tests {
     #[test]
     fn test_info_meta() {
         let spec = dogma_spec();
-        let info = seqspec_info(&spec, "meta");
+        let info = seqspec_info(&spec, "meta").unwrap();
         if let InfoData::Meta(v) = info {
-            let obj = v.as_object().unwrap();
+            let obj = v.as_mapping().unwrap();
             assert!(obj.contains_key("assay_id"));
             assert!(obj.contains_key("name"));
             assert_eq!(obj["assay_id"].as_str().unwrap(), "DOGMAseq-DIG");
@@ -311,7 +371,7 @@ mod tests {
     #[test]
     fn test_info_sequence_spec() {
         let spec = dogma_spec();
-        let info = seqspec_info(&spec, "sequence_spec");
+        let info = seqspec_info(&spec, "sequence_spec").unwrap();
         if let InfoData::SequenceSpec(reads) = info {
             assert_eq!(reads.len(), 9); // 2 RNA + 3 ATAC + 2 Protein + 2 Tag
             let rna_reads: Vec<_> = reads.iter().filter(|r| r.modality == "rna").collect();
@@ -326,7 +386,7 @@ mod tests {
     #[test]
     fn test_info_library_spec() {
         let spec = dogma_spec();
-        let info = seqspec_info(&spec, "library_spec");
+        let info = seqspec_info(&spec, "library_spec").unwrap();
         if let InfoData::LibrarySpec(map) = info {
             assert_eq!(map.len(), 4);
             assert_eq!(map["rna"].len(), 5); // 5 RNA leaf regions
@@ -339,8 +399,7 @@ mod tests {
     #[test]
     fn test_format_modalities_tab() {
         let spec = dogma_spec();
-        let info = seqspec_info(&spec, "modalities");
-        let result = format_info(&spec, info, "modalities", "tab");
+        let result = render_info(&spec, "modalities", "tab").unwrap();
         let parts: Vec<&str> = result.split('\t').collect();
         assert_eq!(parts.len(), 4);
         assert!(parts.contains(&"rna"));
@@ -352,9 +411,8 @@ mod tests {
     #[test]
     fn test_format_meta_json() {
         let spec = dogma_spec();
-        let info = seqspec_info(&spec, "meta");
-        let result = format_info(&spec, info, "meta", "json");
-        let parsed: Value = serde_json::from_str(&result).unwrap();
+        let result = render_info(&spec, "meta", "json").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
         assert!(parsed.is_object());
         assert_eq!(parsed["assay_id"].as_str().unwrap(), "DOGMAseq-DIG");
     }
@@ -362,8 +420,7 @@ mod tests {
     #[test]
     fn test_format_meta_tab() {
         let spec = dogma_spec();
-        let info = seqspec_info(&spec, "meta");
-        let result = format_info(&spec, info, "meta", "tab");
+        let result = render_info(&spec, "meta", "tab").unwrap();
         let parts: Vec<&str> = result.split('\t').collect();
         // Tab format includes: version, assay_id, name, doi, date, description, lib_struct, ...
         assert!(parts.len() >= 7);
@@ -374,8 +431,7 @@ mod tests {
     #[test]
     fn test_format_sequence_spec_tab() {
         let spec = dogma_spec();
-        let info = seqspec_info(&spec, "sequence_spec");
-        let result = format_info(&spec, info, "sequence_spec", "tab");
+        let result = render_info(&spec, "sequence_spec", "tab").unwrap();
         let lines: Vec<&str> = result.lines().collect();
         assert_eq!(lines.len(), 9); // 9 reads total
                                     // First line should be an RNA read
@@ -395,9 +451,8 @@ mod tests {
     #[test]
     fn test_format_sequence_spec_json() {
         let spec = dogma_spec();
-        let info = seqspec_info(&spec, "sequence_spec");
-        let result = format_info(&spec, info, "sequence_spec", "json");
-        let parsed: Value = serde_json::from_str(&result).unwrap();
+        let result = render_info(&spec, "sequence_spec", "json").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
         let arr = parsed.as_array().unwrap();
         assert_eq!(arr.len(), 9);
     }
@@ -405,8 +460,7 @@ mod tests {
     #[test]
     fn test_format_library_spec_tab() {
         let spec = dogma_spec();
-        let info = seqspec_info(&spec, "library_spec");
-        let result = format_info(&spec, info, "library_spec", "tab");
+        let result = render_info(&spec, "library_spec", "tab").unwrap();
         let lines: Vec<&str> = result.lines().collect();
         // Count lines per modality
         let rna_lines = lines.iter().filter(|l| l.starts_with("rna\t")).count();
@@ -416,9 +470,8 @@ mod tests {
     #[test]
     fn test_format_library_spec_json() {
         let spec = dogma_spec();
-        let info = seqspec_info(&spec, "library_spec");
-        let result = format_info(&spec, info, "library_spec", "json");
-        let parsed: Value = serde_json::from_str(&result).unwrap();
+        let result = render_info(&spec, "library_spec", "json").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
         let obj = parsed.as_object().unwrap();
         assert_eq!(obj.len(), 4);
         assert_eq!(obj["rna"].as_array().unwrap().len(), 5);
@@ -427,9 +480,8 @@ mod tests {
     #[test]
     fn test_format_modalities_json() {
         let spec = dogma_spec();
-        let info = seqspec_info(&spec, "modalities");
-        let result = format_info(&spec, info, "modalities", "json");
-        let parsed: Value = serde_json::from_str(&result).unwrap();
+        let result = render_info(&spec, "modalities", "json").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
         let arr = parsed.as_array().unwrap();
         assert_eq!(arr.len(), 4);
     }

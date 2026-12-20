@@ -226,7 +226,7 @@ pub struct CompatFile {
 }
 
 impl CompatFile {
-    fn into_file(self) -> File {
+    pub(crate) fn into_file(self) -> File {
         let filename = self.filename.unwrap_or_default();
         let basename = if filename.is_empty() {
             String::new()
@@ -271,7 +271,7 @@ pub struct CompatOnlist {
 }
 
 impl CompatOnlist {
-    fn into_onlist(self) -> Onlist {
+    pub(crate) fn into_onlist(self) -> Onlist {
         Onlist::new(
             self.file_id.unwrap_or_default(),
             self.filename.unwrap_or_default(),
@@ -339,8 +339,8 @@ impl CompatRegion {
         let sequence_type = self.sequence_type.unwrap_or_else(|| "fixed".to_string());
         let sequence = match self.sequence {
             Some(sequence) => sequence,
-            None if sequence_type == "random" => "X".repeat(min_len as usize),
-            None if sequence_type == "onlist" => "N".repeat(min_len as usize),
+            None if sequence_type == "random" => "X".repeat(min_len.max(0) as usize),
+            None if sequence_type == "onlist" => "N".repeat(min_len.max(0) as usize),
             None => String::new(),
         };
 

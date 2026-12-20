@@ -9,17 +9,13 @@ from argparse import ArgumentParser, Namespace, RawTextHelpFormatter
 from pathlib import Path
 from typing import Any, List
 
-import matplotlib.patches as mpatches
-import matplotlib.pyplot as plt
 import newick
-import numpy as np
-from matplotlib.patches import FancyArrowPatch, Rectangle
-from matplotlib.ticker import MultipleLocator
 
+from seqspec import _native
 from seqspec.Assay import Assay
-from seqspec.Region import complement_sequence
+from seqspec.Region import complement_sequence as complement_sequence
 from seqspec.seqspec_print_html import build_seqspec_view_data, print_seqspec_html
-from seqspec.seqspec_print_utils import libseq
+from seqspec.seqspec_print_utils import libseq as libseq
 from seqspec.utils import is_remote_source, load_spec
 
 STATIC_RENDER_FORMATS = {"seqspec-png", "seqspec-pdf"}
@@ -154,6 +150,8 @@ def run_print(parser: ArgumentParser, args: Namespace) -> None:
                 print(result, file=f)
     else:
         if args.format in STATIC_RENDER_FORMATS:
+            import matplotlib.pyplot as plt
+
             plt.show()
         else:
             print(result)
@@ -206,10 +204,7 @@ def print_seqspec_ascii(spec: Assay) -> str:
     Returns:
         The ASCII formatted string.
     """
-    parts = []
-    for modality in spec.modalities:
-        parts.append(format_libseq(spec, modality, *libseq(spec, modality)))
-    return "\n".join(parts)
+    return _native.require("print", "sequence_ascii").sequence_ascii(spec)
 
 
 def format_libseq(spec: Assay, modality: str, p: List[str], n: List[str]) -> str:
@@ -224,17 +219,8 @@ def format_libseq(spec: Assay, modality: str, p: List[str], n: List[str]) -> str
     Returns:
         The formatted string.
     """
-    libspec = spec.get_libspec(modality)
-
-    return "\n".join(
-        [
-            modality,
-            "---",
-            "\n".join(p),
-            libspec.sequence,
-            complement_sequence(libspec.sequence),
-            "\n".join(n),
-        ]
+    return _native.require("print", "format_strands").format_strands(
+        spec, modality, p, n
     )
 
 
@@ -247,12 +233,8 @@ def print_library_ascii(spec: Assay) -> str:
     Returns:
         The ASCII formatted string.
     """
-    trees = []
-    for r in spec.library_spec:
-        trees.append(r.to_newick())
-    tree_str = ",".join(trees)
-    tree = newick.loads(f"({tree_str})")
-    return tree[0].ascii_art()
+    tree = _native.require("print", "library_tree").library_tree(spec)
+    return newick.loads(tree)[0].ascii_art()
 
 
 def print_seqspec_png(spec: Assay, label: str = "name"):
@@ -269,31 +251,20 @@ def print_seqspec_png(spec: Assay, label: str = "name"):
 
 
 def ensure_axes_list(ax_or_axes):
+    import numpy as np
+
     if isinstance(ax_or_axes, np.ndarray):
         return list(ax_or_axes.ravel())
     return [ax_or_axes]
 
 
 def region_label(region: dict[str, Any], label: str) -> str:
-    if label == "none":
-        return ""
-    if label == "name":
-        return str(region["name"])
-    if label == "region_id":
-        return str(region["region_id"])
-    if label == "length":
-        return str(region["len"])
-    if label == "name+length":
-        return f"{region['name']} ({region['len']})"
-    raise ValueError(f"Unsupported label: {label}")
+    return _native.require("print", "region_label").region_label(region, label)
 
 
 def is_short_region(region: dict[str, Any], text: str) -> bool:
     """Return true when a region label needs an external callout."""
-    if not text:
-        return False
-    length = max(float(region["bp_end"] - region["bp_start"]), 0.0)
-    return length < max(14.0, len(text) * 2.6)
+    return _native.require("print", "short_label").short_label(region, text)
 
 
 def sequence_type_color(sequence_type: str) -> str:
@@ -306,96 +277,44 @@ def sequence_type_stroke(sequence_type: str) -> str:
 
 def estimate_label_width_bp(text: str) -> float:
     """Estimate static label width in nucleotide coordinates."""
-    return max(6.0, len(text) * 4.1)
+    return _native.require("print", "label_width").label_width(text)
 
 
 def choose_callout_lane(
     center: float, text: str, lane_ends: list[float]
 ) -> tuple[int, float]:
-    text_x = center + 4.0
-    label_end = text_x + estimate_label_width_bp(text)
-    gap = 4.0
-
-    for lane, lane_end in enumerate(lane_ends):
-        if text_x >= lane_end + gap:
-            lane_ends[lane] = label_end
-            return lane, text_x
-
-    lane = min(range(len(lane_ends)), key=lane_ends.__getitem__)
-    text_x = lane_ends[lane] + gap
-    lane_ends[lane] = text_x + estimate_label_width_bp(text)
-    return lane, text_x
+    return _native.require("print", "label_lane").label_lane(center, text, lane_ends)
 
 
 def read_label(read: dict[str, Any]) -> str:
-    label = read["label"] or read["read_id"]
-    length = abs(int(read["end"]) - int(read["start"]))
-    return f"{label} ({length})"
+    return _native.require("print", "read_label").read_label(read)
 
 
 def short_region_label_count(regions, label_mode) -> int:
-    return sum(
-        1
-        for region in regions
-        if (text := region_label(region, label_mode)) and is_short_region(region, text)
-    )
+    return _native.require("print", "label_layout").label_layout(
+        regions, label_mode, 0, REGION_BAR_HEIGHT
+    )[0]
 
 
 def callout_lane_capacity(regions, label_mode) -> int:
-    count = short_region_label_count(regions, label_mode)
-    return min(6, max(3, (count + 1) // 2))
+    return _native.require("print", "label_layout").label_layout(
+        regions, label_mode, 0, REGION_BAR_HEIGHT
+    )[1]
 
 
 def estimate_callout_lane_counts(regions, label_mode) -> tuple[int, int]:
-    capacity = callout_lane_capacity(regions, label_mode)
-    lane_ends = {
-        "above": [-float("inf")] * capacity,
-        "below": [-float("inf")] * capacity,
-    }
-    used = {"above": 0, "below": 0}
-    callout_count = 0
-
-    for region in regions:
-        text = region_label(region, label_mode)
-        if not text or not is_short_region(region, text):
-            continue
-
-        start = float(region["bp_start"])
-        end = float(region["bp_end"])
-        center = start + (end - start) / 2.0
-        side = "below" if callout_count % 2 == 0 else "above"
-        lane, _ = choose_callout_lane(center, text, lane_ends[side])
-        used[side] = max(used[side], lane + 1)
-        callout_count += 1
-
-    return used["above"], used["below"]
+    return _native.require("print", "label_layout").label_layout(
+        regions, label_mode, 0, REGION_BAR_HEIGHT
+    )[2]
 
 
 def draw_region_labels(ax, regions, label_mode, bar_y, bar_h, fontsize):
-    callout_count = 0
-    capacity = callout_lane_capacity(regions, label_mode)
-    callout_lanes = {
-        "above": [-float("inf")] * capacity,
-        "below": [-float("inf")] * capacity,
-    }
-    for region in regions:
-        text = region_label(region, label_mode)
-        if not text:
-            continue
-
-        start = float(region["bp_start"])
-        end = float(region["bp_end"])
-        center = start + (end - start) / 2.0
-
-        if is_short_region(region, text):
-            side = "below" if callout_count % 2 == 0 else "above"
-            lane, text_x = choose_callout_lane(center, text, callout_lanes[side])
-            if side == "above":
-                anchor_y = bar_y + bar_h
-                text_y = bar_y + bar_h + 0.42 + 0.48 * lane
-            else:
-                anchor_y = bar_y
-                text_y = bar_y - 0.56 - 0.48 * lane
+    _, _, _, labels = _native.require("print", "label_layout").label_layout(
+        regions, label_mode, bar_y, bar_h
+    )
+    for text, center, callout in labels:
+        if callout is not None:
+            text_x, anchor_y, text_y = callout
             label_left = text_x - 0.65
             ax.plot(
                 [center, center],
@@ -425,7 +344,6 @@ def draw_region_labels(ax, regions, label_mode, bar_y, bar_h, fontsize):
                 clip_on=False,
                 zorder=8,
             )
-            callout_count += 1
         else:
             ax.text(
                 center,
@@ -444,6 +362,8 @@ def draw_region_labels(ax, regions, label_mode, bar_y, bar_h, fontsize):
 def draw_regions(
     ax, modality: dict[str, Any], label_mode: str, fontsize: int
 ) -> set[str]:
+    from matplotlib.patches import Rectangle
+
     bar_y = 0.0
     bar_h = REGION_BAR_HEIGHT
     group_gap = 0.16
@@ -508,10 +428,12 @@ def draw_reads(
     above_callout_lanes: int,
     below_callout_lanes: int,
 ) -> tuple[float, float, float, float]:
-    pos_reads = [read for read in modality["reads"] if read["strand"] == "pos"]
-    neg_reads = [read for read in modality["reads"] if read["strand"] == "neg"]
+    from matplotlib.patches import FancyArrowPatch, Rectangle
+
+    rows, y_min, y_max = _native.require("print", "read_layout").read_layout(
+        modality["reads"], above_callout_lanes, below_callout_lanes
+    )
     x_min, x_max = 0.0, float(modality["total_bp"])
-    y_min, y_max = -2.35, 2.05
 
     def draw_read(read, y, color_index, above):
         nonlocal x_min, x_max
@@ -586,18 +508,8 @@ def draw_reads(
                 zorder=7,
             )
 
-    y = max(1.38, 1.05 + 0.52 * above_callout_lanes)
-    for index, read in enumerate(pos_reads):
-        draw_read(read, y, index, True)
-        y_max = max(y_max, y + 0.45)
-        y += 0.36
-
-    y = min(-1.62, -1.02 - 0.52 * below_callout_lanes)
-    for index, read in enumerate(neg_reads):
-        draw_read(read, y, len(pos_reads) + index, False)
-        y_min = min(y_min, y - 0.40)
-        y -= 0.36
-
+    for index, (position, y, above) in enumerate(rows):
+        draw_read(modality["reads"][position], y, index, above)
     return x_min, x_max, y_min, y_max
 
 
@@ -611,14 +523,18 @@ def plot_png(payload: dict[str, Any], label: str = "name"):
     Returns:
         The matplotlib figure.
     """
+    import matplotlib.patches as mpatches
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import MultipleLocator
+
     modalities = payload["modalities"]
     nmodes = len(modalities)
     max_short_regions = max(
         (short_region_label_count(m["regions"], label) for m in modalities), default=0
     )
-    fig_h = max(1.8 * nmodes, 2.4, 2.2 * nmodes + 0.18 * max_short_regions)
-
-    base_fs = 10 if nmodes <= 2 else 9
+    fig_h, base_fs = _native.require("print", "figure_size").figure_size(
+        nmodes, max_short_regions
+    )
     plt.rcParams.update({"font.size": base_fs})
 
     fig, axes = plt.subplots(

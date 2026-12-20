@@ -7,6 +7,7 @@ from argparse import ArgumentParser, Namespace, RawTextHelpFormatter
 from pathlib import Path
 from typing import List
 
+from seqspec import _native
 from seqspec.Assay import Assay
 from seqspec.Region import Region
 from seqspec.utils import write_pydantic_to_file_or_stdout
@@ -61,7 +62,6 @@ def run_init(parser: ArgumentParser, args: Namespace) -> None:
 
     modalities = [m.strip() for m in args.modalities.split(",") if m.strip()]
     spec = seqspec_init(args.name, args.doi, args.date, args.description, modalities)
-    # Build empty assay with meta Regions only
 
     write_pydantic_to_file_or_stdout(spec, args.output)
 
@@ -69,27 +69,8 @@ def run_init(parser: ArgumentParser, args: Namespace) -> None:
 def seqspec_init(
     name: str, doi: str, date: str, description: str, modalities: List[str]
 ) -> Assay:
-    meta_regions: List[Region] = [
-        Region(
-            region_id=mod, region_type="meta", name=mod, sequence_type="", regions=[]
-        )
-        for mod in modalities
-    ]
-
-    spec = Assay(
-        assay_id="",
-        name=name,
-        doi=doi,
-        date=date,
-        description=description,
-        modalities=modalities,
-        lib_struct="",
-        sequence_protocol=None,
-        sequence_kit=None,
-        library_protocol=None,
-        library_kit=None,
-        sequence_spec=[],
-        library_spec=meta_regions,
+    """Create an empty assay with one top-level region per modality."""
+    fields = dict(name=name, doi=doi, date=date, description=description)
+    return _native.require("init", "init_assay").init_assay(
+        Assay, Region, fields, modalities
     )
-    spec.update_spec()
-    return spec

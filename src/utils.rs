@@ -6,11 +6,11 @@ use crate::models::read::Read;
 use crate::models::region::{Region, RegionCoordinate};
 
 use anyhow::{Context, Result};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde_yaml;
 use serde_yaml::Value;
 use std::io::{Cursor, Read as IoRead};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub fn complement_base(c: char) -> char {
     match c {
@@ -45,6 +45,30 @@ pub fn complement_seq(s: &str) -> String {
 //     Ok(obj.into())
 // }
 
+/// Four-space indentation and ASCII escapes, as in the Python CLI.
+pub(crate) fn pretty_json(value: &(impl serde::Serialize + ?Sized)) -> serde_json::Result<String> {
+    let mut buf = Vec::new();
+    let indent = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+    value.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut buf, indent,
+    ))?;
+    let json = String::from_utf8(buf).map_err(serde::ser::Error::custom)?;
+    // Match json.dumps(..., indent=4), including ASCII escapes for Unicode names.
+    if json.is_ascii() && !json.contains('\x7f') {
+        return Ok(json);
+    }
+    let mut escaped = String::with_capacity(json.len());
+    for unit in json.encode_utf16() {
+        if unit < 127 {
+            escaped.push(unit as u8 as char);
+        } else {
+            use std::fmt::Write;
+            write!(escaped, "\\u{unit:04x}").unwrap();
+        }
+    }
+    Ok(escaped)
+}
+
 pub fn is_remote_source(source: &str) -> bool {
     matches!(
         source.split_once("://").map(|(scheme, _)| scheme),
@@ -77,7 +101,7 @@ pub fn load_spec_path(spec: &Path) -> Result<Assay> {
     drop(f);
 
     let reader: Box<dyn IoRead> = if magic == [0x1f, 0x8b] {
-        let gz = GzDecoder::new(
+        let gz = MultiGzDecoder::new(
             std::fs::File::open(spec)
                 .with_context(|| format!("Could not open file '{}'.", spec.display()))?,
         );
@@ -94,7 +118,7 @@ pub fn load_spec_path(spec: &Path) -> Result<Assay> {
 
 pub fn load_spec_bytes(bytes: &[u8]) -> Result<Assay> {
     let reader: Box<dyn IoRead> = if bytes.starts_with(&[0x1f, 0x8b]) {
-        Box::new(GzDecoder::new(Cursor::new(bytes.to_vec())))
+        Box::new(MultiGzDecoder::new(Cursor::new(bytes.to_vec())))
     } else {
         Box::new(Cursor::new(bytes.to_vec()))
     };
@@ -155,6 +179,31 @@ fn strip_yaml_tags(value: Value) -> Value {
     }
 }
 
+pub(crate) fn full_path(spec_base: Option<&Path>, url: &str) -> String {
+    let Some(base) = spec_base else {
+        return url.to_owned();
+    };
+    // Like pathlib, collapse repeated separators and "." but preserve "..".
+    let joined = base.join(url);
+    let path: PathBuf = joined
+        .components()
+        .filter(|c| *c != Component::CurDir)
+        .collect();
+    #[cfg(unix)]
+    {
+        // POSIX pathlib preserves exactly two leading slashes.
+        let raw = joined.as_os_str().as_encoded_bytes();
+        if raw.starts_with(b"//") && !raw.starts_with(b"///") {
+            return format!("/{}", path.display());
+        }
+    }
+    if path.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
 pub fn local_resource_url<'a>(
     url: &'a str,
     filename: &str,
@@ -171,34 +220,38 @@ pub fn local_onlist_locator(onlist: &Onlist) -> Result<&str, String> {
     local_resource_url(&onlist.url, &onlist.filename, "onlist")
 }
 
-/// Read a local text file into Vec<String>, handling optional .gz
+// A row may include feature labels after the onlist value.
+fn onlist_values(text: &str) -> Vec<String> {
+    text.split(['\n', '\r'])
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Read an onlist, allowing a .gz sibling when the original path is missing.
 pub fn read_local_list(path: &std::path::Path) -> Result<Vec<String>, String> {
-    let p = if path.exists() {
-        path.to_path_buf()
-    } else {
-        let gz = std::path::PathBuf::from(format!("{}.gz", path.display()));
-        gz
-    };
+    let mut p = path.to_path_buf();
+    if !path.exists() && !path.as_os_str().as_encoded_bytes().ends_with(b".gz") {
+        let mut gz = path.as_os_str().to_owned();
+        gz.push(".gz");
+        if Path::new(&gz).is_file() {
+            p = gz.into();
+        }
+    }
     if !p.exists() {
         return Err(format!("path not found: {}", path.display()));
     }
-    if p.extension().map(|e| e == "gz").unwrap_or(false) {
-        let f = std::fs::File::open(&p).map_err(|e| e.to_string())?;
-        let mut dec = GzDecoder::new(f);
-        let mut s = String::new();
-        use std::io::Read;
-        dec.read_to_string(&mut s).map_err(|e| e.to_string())?;
-        Ok(s.lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect())
+    let text = if p.as_os_str().as_encoded_bytes().ends_with(b".gz") {
+        let file = std::fs::File::open(p).map_err(|e| e.to_string())?;
+        let mut text = String::new();
+        MultiGzDecoder::new(file)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        text
     } else {
-        let s = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
-        Ok(s.lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect())
-    }
+        std::fs::read_to_string(p).map_err(|e| e.to_string())?
+    };
+    Ok(onlist_values(&text))
 }
 
 /// Fetch a remote text file (http/https/ftp) and return lines
@@ -208,7 +261,7 @@ pub fn read_remote_list(url: &str, remote_access: &RemoteAccess) -> Result<Vec<S
             let mut data = Vec::new();
             reader.read_to_end(&mut data)?;
             let text = if url.ends_with(".gz") {
-                let mut dec = GzDecoder::new(&data[..]);
+                let mut dec = MultiGzDecoder::new(&data[..]);
                 let mut s = String::new();
                 dec.read_to_string(&mut s)?;
                 s
@@ -218,11 +271,7 @@ pub fn read_remote_list(url: &str, remote_access: &RemoteAccess) -> Result<Vec<S
             Ok(text)
         })
         .map_err(|e| e.to_string())?;
-    Ok(text
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect())
+    Ok(onlist_values(&text))
 }
 
 /// Map a read_id to the ordered list of regions on that read's strand.
@@ -238,39 +287,82 @@ pub fn map_read_id_to_regions(
     modality: &str,
     read_id: &str,
 ) -> Result<(Read, Vec<Region>), String> {
-    // get the read object and primer id
+    try_map_read_id_to_regions(spec, modality, read_id)
+        .map_err(|err| err.message(modality, read_id))
+}
+
+pub(crate) fn try_map_read_id_to_regions(
+    spec: &Assay,
+    modality: &str,
+    read_id: &str,
+) -> Result<(Read, Vec<Region>), ReadMappingError> {
+    let (read, paths) = read_region_paths(spec, modality, Some(read_id))?;
+    let regions = paths
+        .into_iter()
+        .map(|path| spec.region_at(&path).clone())
+        .collect();
+    Ok((read.clone(), regions))
+}
+
+#[derive(Debug)]
+pub(crate) enum ReadMappingError {
+    Read,
+    Modality(String),
+    Primer(String, Vec<String>),
+}
+
+impl ReadMappingError {
+    pub(crate) fn message(&self, modality: &str, read_id: &str) -> String {
+        match self {
+            Self::Read => format!("read_id '{read_id}' not found"),
+            Self::Modality(_) => format!("modality '{modality}' not found in library_spec"),
+            Self::Primer(id, ids) => format!("primer_id '{id}' not found in regions {ids:?}"),
+        }
+    }
+}
+
+/// Keep paths until the caller decides whether it wants copies or the original objects.
+pub(crate) fn read_region_paths<'a>(
+    spec: &'a Assay,
+    modality: &str,
+    read_id: Option<&str>,
+) -> Result<(&'a Read, Vec<Vec<usize>>), ReadMappingError> {
     let read = spec
-        .get_read(read_id)
-        .ok_or_else(|| format!("read_id '{}' not found", read_id))?;
-    let primer_id = read.primer_id.clone();
-
-    // get all atomic elements from library
-    let libspec = spec
-        .get_libspec(modality)
-        .ok_or_else(|| format!("modality '{}' not found in library_spec", modality))?;
-
-    // get the (ordered) leaves ensuring region with primer_id is included (but not its children)
-    let leaves = libspec.get_leaves_with_region_id(&primer_id);
-
-    // get the index of the primer in the list of leaves
-    let primer_idx = leaves
+        .sequence_spec
         .iter()
-        .position(|leaf| leaf.region_id == primer_id)
-        .ok_or_else(|| {
-            let ids: Vec<String> = leaves.iter().map(|l| l.region_id.clone()).collect();
-            format!("primer_id '{}' not found in regions {:?}", primer_id, ids)
-        })?;
-
-    // If we are on the opposite strand, we go in the opposite way
-    let rgns: Vec<Region> = if read.strand == "neg" {
-        let mut v = leaves[..primer_idx].to_vec();
-        v.reverse();
-        v
+        .find(|read| Some(read.read_id.as_str()) == read_id)
+        .ok_or(ReadMappingError::Read)?;
+    let root = spec
+        .library_index(modality)
+        .map_err(ReadMappingError::Modality)?;
+    let mut leaves = Vec::new();
+    let mut primer = None;
+    spec.library_spec[root].visit_leaves_with_region_id(
+        &read.primer_id,
+        &mut vec![root],
+        &mut |region, path| {
+            if primer.is_none() && region.region_id == read.primer_id {
+                primer = Some(leaves.len());
+            }
+            leaves.push(path.to_vec());
+        },
+    );
+    let index = primer.ok_or_else(|| {
+        ReadMappingError::Primer(
+            read.primer_id.clone(),
+            leaves
+                .iter()
+                .map(|p| spec.region_at(p).region_id.clone())
+                .collect(),
+        )
+    })?;
+    if read.strand == "neg" {
+        leaves.truncate(index);
+        leaves.reverse();
     } else {
-        leaves[primer_idx + 1..].to_vec()
-    };
-
-    Ok((read, rgns))
+        leaves.drain(..=index);
+    }
+    Ok((read, leaves))
 }
 
 /// Given an ordered list of Regions, produce contiguous RegionCoordinates
@@ -331,6 +423,18 @@ mod tests {
         let spec = load_spec(&PathBuf::from("tests/fixtures/spec.yaml.gz"));
         assert_eq!(spec.assay_id, "DOGMAseq-DIG");
         assert_eq!(spec.seqspec_version, Some("0.4.0".to_string()));
+    }
+
+    #[test]
+    fn gzipped_spec_reads_all_members() {
+        let yaml = std::fs::read("tests/fixtures/spec.yaml").unwrap();
+        let mut data = Vec::new();
+        for chunk in yaml.chunks(4096) {
+            let mut encoder = GzEncoder::new(&mut data, Compression::fast());
+            encoder.write_all(chunk).unwrap();
+            encoder.finish().unwrap();
+        }
+        assert_eq!(load_spec_bytes(&data).unwrap(), dogma_spec());
     }
 
     #[test]
@@ -650,6 +754,14 @@ mod tests {
     }
 
     // ---- read_local_list ----
+
+    #[test]
+    fn test_onlist_values_skip_blank_lines_and_feature_labels() {
+        let rows = "  AAA\tfeature-1\r\n   \nCCC label\rGGG\n";
+        assert_eq!(onlist_values(rows), ["AAA", "CCC", "GGG"]);
+        let path = Path::new("tests/fixtures/protein_feature_barcodes.txt");
+        assert_eq!(read_local_list(path).unwrap()[0], "AACCCACCGTTGTTA");
+    }
 
     #[test]
     fn test_read_local_list_plain() {

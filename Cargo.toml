@@ -14,6 +14,7 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 anyhow = "1"
 clap = { version = "4.5.46", features = ["derive", "env"] }
+indexmap = { version = "2", features = ["serde"] }
 jsonschema = "0.33.0"
 pyo3 = { version = "0.25", optional = true, features = ["extension-module", "abi3-py312"] }
 # pythonize = "0.25.0"
@@ -24,10 +25,12 @@ thiserror = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 flate2 = "1"
 toml = "0.8"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 resvg = "0.47.0"
 svg2pdf = "0.13.0"
 
 
 [features]
 default = []
-python-binding = ["pyo3"]          # enable PyO3 only when building Python wheels
+# Keep schema diagnostics in declaration order in the Python API.
+python-binding = ["pyo3", "serde_json/preserve_order"]

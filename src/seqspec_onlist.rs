@@ -1,11 +1,11 @@
 use crate::auth::RemoteAccess;
 use crate::models::assay::Assay;
 use crate::models::onlist::Onlist;
-use crate::seqspec_find::{find_by_region_id, find_by_region_type};
+use crate::seqspec_find::{find_locations, FindLocations};
 use crate::utils;
 use clap::Args;
 use std::fs;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Args)]
@@ -39,12 +39,15 @@ pub struct OnlistArgs {
 
 pub fn run_onlist(args: &OnlistArgs) {
     validate_onlist_args(args);
-    let base_path = args
-        .yaml
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let spec = utils::load_spec(&args.yaml);
+    let source = std::path::absolute(&args.yaml).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
+    let base_path = source.parent().unwrap_or(Path::new("."));
+    let spec = utils::load_spec_path(&args.yaml).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
     let remote_access = RemoteAccess::load(args.auth_profile.as_deref()).unwrap_or_else(|err| {
         eprintln!("{}", err);
         std::process::exit(1);
@@ -63,17 +66,21 @@ pub fn run_onlist(args: &OnlistArgs) {
     if let Some(fmt) = &args.format {
         let save_path = args.output.clone().unwrap_or(base_path.join("joined.txt"));
         let result_path =
-            join_onlists_and_save(&onlists, fmt, &save_path, &base_path, &remote_access);
+            join_onlists_and_save(&onlists, fmt, &save_path, base_path, &remote_access)
+                .unwrap_or_else(|err| {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                });
         println!("{}", result_path.display());
-    } else if let Some(out) = &args.output {
-        let result_paths = download_onlists_to_path(&onlists, out, &base_path, &remote_access);
-        for p in result_paths {
-            println!("{}", p.url);
-        }
     } else {
-        let urls = get_onlist_urls(&onlists, &base_path);
-        for u in urls {
-            println!("{}", u.url);
+        let urls =
+            download_onlists_to_path(&onlists, args.output.as_deref(), base_path, &remote_access)
+                .unwrap_or_else(|err| {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                });
+        for url in urls {
+            println!("{url}");
         }
     }
 }
@@ -91,224 +98,285 @@ fn validate_onlist_args(args: &OnlistArgs) {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum OnlistError {
+    Value(String),
+    Index(String, Vec<String>),
+}
+
+impl std::fmt::Display for OnlistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Value(msg) => f.write_str(msg),
+            Self::Index(msg, ids) if ids.is_empty() => write!(f, "{msg} []"),
+            Self::Index(msg, ids) => write!(f, "{msg} ['{}']", ids.join("', '")),
+        }
+    }
+}
+
 fn get_onlists(
     spec: &Assay,
     modality: &str,
     selector: &str,
     id: Option<&str>,
-) -> Result<Vec<Onlist>, String> {
+) -> Result<Vec<Onlist>, OnlistError> {
+    Ok(onlist_paths(spec, modality, selector, id)?
+        .into_iter()
+        .filter_map(|path| spec.region_at(&path).get_onlist())
+        .collect())
+}
+
+/// Return paths, not file IDs: multiple regions may refer to the same onlist.
+pub(crate) fn onlist_paths(
+    spec: &Assay,
+    modality: &str,
+    selector: &str,
+    id: Option<&str>,
+) -> Result<Vec<Vec<usize>>, OnlistError> {
+    let query = id.unwrap_or("None");
     match selector {
-        "region-type" => {
-            let mut out: Vec<Onlist> = Vec::new();
-            let mut matches_by_read: Vec<(String, Vec<Onlist>)> = Vec::new();
-            for rd in spec.get_seqspec(modality) {
-                if let Ok((_read, rgns)) =
-                    utils::map_read_id_to_regions(spec, modality, &rd.read_id)
-                {
-                    let mut ordered: Vec<Onlist> = Vec::new();
-                    for r in rgns {
-                        if r.region_type.matches(id.unwrap_or("")) {
-                            if let Some(ol) = r.get_onlist() {
-                                ordered.push(ol);
-                            }
-                        }
-                    }
-                    if !ordered.is_empty() {
-                        matches_by_read.push((rd.read_id.clone(), ordered));
-                    }
-                }
-            }
-            if matches_by_read.len() == 1 {
-                return Ok(matches_by_read.remove(0).1);
-            }
-            if matches_by_read.len() > 1 {
-                let read_ids = matches_by_read
-                    .iter()
-                    .map(|(read_id, _)| read_id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(format!(
-                    "region-type '{}' matches regions in multiple reads for modality '{}': {}. Use -s read or -s region to disambiguate.",
-                    id.unwrap_or(""),
-                    modality,
-                    read_ids
-                ));
-            }
-            let regions = find_by_region_type(spec, modality, id.unwrap_or(""));
-            for r in regions {
-                if let Some(ol) = r.get_onlist() {
-                    out.push(ol);
-                }
-            }
-            Ok(out)
-        }
-        "region" => {
-            let mut out: Vec<Onlist> = Vec::new();
-            let regions = find_by_region_id(spec, modality, id.unwrap_or(""));
-            for r in regions {
-                if let Some(ol) = r.get_onlist() {
-                    out.push(ol);
-                }
-            }
-            if out.is_empty() {
-                return Err(format!("No onlist found for region {}", id.unwrap_or("")));
-            }
-            Ok(out)
-        }
         "read" => {
-            let (read, rgns) = utils::map_read_id_to_regions(spec, modality, id.unwrap_or(""))
-                .map_err(|err| err.to_string())?;
-            let region_coordinates = utils::project_regions_to_coordinates(rgns);
-            let clipped = utils::itx_read(region_coordinates, 0, read.max_len);
-            let mut out: Vec<Onlist> = Vec::new();
-            for rc in clipped {
-                if let Some(ol) = rc.region.get_onlist() {
-                    out.push(ol);
+            use utils::ReadMappingError;
+            let (read, mut paths) =
+                utils::read_region_paths(spec, modality, id).map_err(|err| match err {
+                    ReadMappingError::Read => OnlistError::Index(
+                        format!("read_id {query} not found in reads"),
+                        spec.sequence_spec
+                            .iter()
+                            .map(|r| r.read_id.clone())
+                            .collect(),
+                    ),
+                    ReadMappingError::Primer(primer, ids) => {
+                        OnlistError::Index(format!("primer_id {primer} not found in regions"), ids)
+                    }
+                    ReadMappingError::Modality(msg) => OnlistError::Value(msg),
+                })?;
+            // The read selector clips to [0, max_len). Count every region,
+            // including those without an onlist, when advancing the offset.
+            let mut stop = 0i128;
+            paths.retain(|path| {
+                let region = spec.region_at(path);
+                let start = stop;
+                stop += i128::from(region.max_len);
+                start < i128::from(read.max_len) && stop > 0 && region.onlist.is_some()
+            });
+            return Ok(paths);
+        }
+        "region-type" => {
+            // For a unique read, preserve its strand order across the whole
+            // library. This selector is not clipped to the read window.
+            let mut hits = Vec::new();
+            let mut names = Vec::new();
+            for read in spec.sequence_spec.iter().filter(|r| r.modality == modality) {
+                let Ok((_, paths)) = utils::read_region_paths(spec, modality, Some(&read.read_id))
+                else {
+                    continue;
+                };
+                let before = hits.len();
+                hits.extend(paths.into_iter().filter(|path| {
+                    let region = spec.region_at(path);
+                    region.onlist.is_some() && region.region_type.matches(query)
+                }));
+                if hits.len() > before {
+                    names.push(read.read_id.as_str());
                 }
             }
-            Ok(out)
+            match names.len() {
+                0 => {} // Fall back to library order when no read covers the type.
+                1 => return Ok(hits),
+                _ => return Err(OnlistError::Value(format!(
+                    "region-type '{query}' matches regions in multiple reads for modality '{modality}': {}. Use -s read or -s region to disambiguate.",
+                    names.join(", ")
+                ))),
+            }
         }
-        _ => Ok(Vec::new()),
+        "region" => {}
+        _ => return Err(OnlistError::Value(format!("Unknown selector: {selector}"))),
     }
-}
 
-struct UrlInfo {
-    url: String,
-}
-
-fn get_onlist_urls(onlists: &Vec<Onlist>, base_path: &Path) -> Vec<UrlInfo> {
-    let mut urls = Vec::new();
-    for ol in onlists {
-        let url = if ol.urltype == "local" {
-            base_path
-                .join(utils::local_onlist_locator(ol).unwrap_or_else(|err| {
-                    eprintln!("{}", err);
-                    std::process::exit(1);
-                }))
-                .to_string_lossy()
-                .to_string()
-        } else {
-            ol.url.clone()
-        };
-        urls.push(UrlInfo { url });
+    let FindLocations::Regions(mut paths) =
+        find_locations(spec, selector, modality, id).map_err(OnlistError::Value)?
+    else {
+        unreachable!("only region selectors reach the library lookup");
+    };
+    paths.retain(|path| spec.region_at(path).onlist.is_some());
+    if paths.is_empty() && selector == "region" {
+        return Err(OnlistError::Value(format!(
+            "No onlist found for region {query}"
+        )));
     }
-    urls
+    Ok(paths)
 }
 
-struct PathInfo {
-    url: String,
+/// A local onlist is never copied. Without an output path, remote URLs
+/// are also returned as-is and no network access is needed.
+pub(crate) fn onlist_url(
+    ol: &Onlist,
+    base_path: &Path,
+    output: Option<&Path>,
+) -> Result<String, String> {
+    if ol.urltype == "local" {
+        return Ok(utils::full_path(
+            Some(base_path),
+            utils::local_onlist_locator(ol)?,
+        ));
+    }
+    let Some(out) = output else {
+        return Ok(ol.url.clone());
+    };
+    let name = out.file_name().unwrap_or_default().to_string_lossy();
+    Ok(utils::full_path(
+        out.parent(),
+        &format!("{}_{name}", ol.file_id),
+    ))
+}
+
+fn read_remote(ol: &Onlist, remote_access: &RemoteAccess) -> Result<Vec<String>, String> {
+    let url = if ol.url.is_empty() {
+        &ol.filename
+    } else {
+        &ol.url
+    };
+    utils::read_remote_list(url, remote_access)
+        .map_err(|err| format!("Could not read onlist '{}': {err}", ol.filename))
 }
 
 fn download_onlists_to_path(
-    onlists: &Vec<Onlist>,
-    output_path: &Path,
+    onlists: &[Onlist],
+    output_path: Option<&Path>,
     base_path: &Path,
     remote_access: &RemoteAccess,
-) -> Vec<PathInfo> {
-    let mut out = Vec::new();
-    for ol in onlists {
-        if ol.urltype == "local" {
-            let local = base_path.join(utils::local_onlist_locator(ol).unwrap_or_else(|err| {
-                eprintln!("{}", err);
-                std::process::exit(1);
-            }));
-            out.push(PathInfo {
-                url: local.to_string_lossy().to_string(),
-            });
-        } else {
-            let content = utils::read_remote_list(&ol.url, remote_access).unwrap_or_default();
-            let filename = format!(
-                "{}_{}",
-                ol.file_id,
-                output_path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-            );
-            let download_path = output_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(filename);
-            write_onlist(&content, &download_path);
-            out.push(PathInfo {
-                url: download_path.to_string_lossy().to_string(),
-            });
-        }
-    }
-    out
+) -> Result<Vec<String>, String> {
+    onlists
+        .iter()
+        .map(|ol| {
+            let url = onlist_url(ol, base_path, output_path)?;
+            if output_path.is_some() && ol.urltype != "local" {
+                let content = read_remote(ol, remote_access)?;
+                write_onlist(content, Path::new(&url))?;
+            }
+            Ok(url)
+        })
+        .collect()
 }
 
 fn join_onlists_and_save(
-    onlists: &Vec<Onlist>,
+    onlists: &[Onlist],
     format_type: &str,
     output_path: &Path,
     base_path: &Path,
     remote_access: &RemoteAccess,
-) -> PathBuf {
-    let mut contents: Vec<Vec<String>> = Vec::new();
+) -> Result<PathBuf, String> {
+    let mut contents = Vec::with_capacity(onlists.len());
     for ol in onlists {
         let content = if ol.urltype == "local" {
-            let locator = utils::local_onlist_locator(ol).unwrap_or_else(|err| {
-                eprintln!("{}", err);
-                std::process::exit(1);
-            });
-            utils::read_local_list(&base_path.join(locator)).unwrap_or_default()
+            let locator = utils::local_onlist_locator(ol)?;
+            utils::read_local_list(&base_path.join(locator))?
         } else {
-            utils::read_remote_list(&ol.url, remote_access).unwrap_or_default()
+            read_remote(ol, remote_access)?
         };
         contents.push(content);
     }
-    let joined = join_onlist_contents(contents, format_type);
-    write_onlist(&joined, output_path);
-    output_path.to_path_buf()
+    // Finish reading every input before opening a possibly existing output.
+    write_onlist(OnlistRows::new(contents, format_type)?, output_path)?;
+    Ok(output_path.to_owned())
 }
 
-fn write_onlist(onlist: &Vec<String>, path: &Path) {
-    let mut f = fs::File::create(path).unwrap();
-    for line in onlist {
-        writeln!(f, "{}", line).unwrap();
+fn write_onlist(rows: impl IntoIterator<Item = String>, path: &Path) -> Result<(), String> {
+    write_rows(rows, path)
+        .map_err(|err| format!("Could not write onlist '{}': {err}", path.display()))
+}
+
+pub(crate) fn write_rows(
+    rows: impl IntoIterator<Item = String>,
+    path: &Path,
+) -> std::io::Result<()> {
+    let mut output = BufWriter::new(fs::File::create(path)?);
+    for line in rows {
+        writeln!(output, "{line}")?;
     }
+    output.flush()
 }
 
-fn join_onlist_contents(lists: Vec<Vec<String>>, format_type: &str) -> Vec<String> {
-    match format_type {
-        "product" => join_product_onlist(lists),
-        "multi" => join_multi_onlist(lists),
-        _ => Vec::new(),
-    }
+/// Keep just the input pools and the current row. Advancing the rightmost
+/// column first matches itertools.product, including a single empty product.
+pub(crate) struct Product<T> {
+    columns: Vec<Vec<T>>,
+    indices: Vec<usize>,
+    done: bool,
 }
 
-fn join_product_onlist(lsts: Vec<Vec<String>>) -> Vec<String> {
-    fn cartesian(acc: Vec<String>, rest: &[Vec<String>]) -> Vec<String> {
-        if rest.is_empty() {
-            return acc;
+impl<T> Product<T> {
+    pub(crate) fn new(columns: Vec<Vec<T>>) -> Self {
+        Self {
+            indices: vec![0; columns.len()],
+            done: columns.iter().any(Vec::is_empty),
+            columns,
         }
-        let mut out = Vec::new();
-        for a in &acc {
-            for b in &rest[0] {
-                out.push(format!("{}{}", a, b));
-            }
-        }
-        cartesian(out, &rest[1..])
     }
-    if lsts.is_empty() {
-        return Vec::new();
-    }
-    let init = lsts[0].clone();
-    cartesian(init, &lsts[1..])
-}
 
-fn join_multi_onlist(lsts: Vec<Vec<String>>) -> Vec<String> {
-    let max_len = lsts.iter().map(|v| v.len()).max().unwrap_or(0);
-    let mut out = Vec::new();
-    for i in 0..max_len {
-        let row: Vec<String> = lsts
+    pub(crate) fn next_row(&mut self) -> Option<Vec<&T>> {
+        if self.done {
+            return None;
+        }
+        let row = self
+            .columns
             .iter()
-            .map(|v| v.get(i).cloned().unwrap_or_else(|| "-".to_string()))
+            .zip(&self.indices)
+            .map(|(col, &i)| &col[i])
             .collect();
-        out.push(row.join(" "));
+        for (col, i) in self.columns.iter().zip(&mut self.indices).rev() {
+            *i += 1;
+            if *i < col.len() {
+                return Some(row);
+            }
+            *i = 0;
+        }
+        self.done = true;
+        Some(row)
     }
-    out
+}
+
+/// None denotes an exhausted column, not an empty string.
+pub(crate) fn multi_row(cells: impl Iterator<Item = Option<String>>) -> Option<String> {
+    let mut row = String::new();
+    let mut any = false;
+    for (i, cell) in cells.enumerate() {
+        if i != 0 {
+            row.push(' ');
+        }
+        any |= cell.is_some();
+        row.push_str(cell.as_deref().unwrap_or("-"));
+    }
+    any.then_some(row)
+}
+
+pub(crate) enum OnlistRows {
+    Product(Product<String>),
+    Multi(Vec<std::vec::IntoIter<String>>),
+}
+
+impl OnlistRows {
+    pub(crate) fn new(columns: Vec<Vec<String>>, format: &str) -> Result<Self, String> {
+        match format {
+            "product" => Ok(Self::Product(Product::new(columns))),
+            "multi" => Ok(Self::Multi(
+                columns.into_iter().map(Vec::into_iter).collect(),
+            )),
+            _ => Err(format!("Unknown format type: {format}")),
+        }
+    }
+}
+
+impl Iterator for OnlistRows {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        match self {
+            Self::Product(rows) => Some(rows.next_row()?.into_iter().map(String::as_str).collect()),
+            Self::Multi(columns) => multi_row(columns.iter_mut().map(Iterator::next)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -329,9 +397,17 @@ mod tests {
     }
 
     #[test]
+    fn test_large_product_yields_only_requested_rows() {
+        let columns = vec![vec!["a".into(), "b".into()]; 64];
+        let mut rows = OnlistRows::new(columns, "product").unwrap();
+        assert_eq!(rows.next().unwrap(), "a".repeat(64));
+        assert_eq!(rows.next().unwrap(), format!("{}b", "a".repeat(63)));
+    }
+
+    #[test]
     fn test_join_product() {
         let lists = vec![vec!["A".into(), "B".into()], vec!["1".into(), "2".into()]];
-        let result = join_product_onlist(lists);
+        let result: Vec<_> = OnlistRows::new(lists, "product").unwrap().collect();
         assert_eq!(result.len(), 4);
         assert!(result.contains(&"A1".to_string()));
         assert!(result.contains(&"A2".to_string()));
@@ -346,7 +422,7 @@ mod tests {
             vec!["1".into()],
             vec!["x".into(), "y".into()],
         ];
-        let result = join_product_onlist(lists);
+        let result: Vec<_> = OnlistRows::new(lists, "product").unwrap().collect();
         assert_eq!(result.len(), 4); // 2 * 1 * 2
         assert!(result.contains(&"A1x".to_string()));
         assert!(result.contains(&"B1y".to_string()));
@@ -355,8 +431,12 @@ mod tests {
     #[test]
     fn test_join_product_empty() {
         let lists: Vec<Vec<String>> = vec![];
-        let result = join_product_onlist(lists);
-        assert!(result.is_empty());
+        let result: Vec<_> = OnlistRows::new(lists, "product").unwrap().collect();
+        assert_eq!(result, [""]);
+        assert_eq!(
+            OnlistRows::new(vec![vec![]], "product").unwrap().next(),
+            None
+        );
     }
 
     #[test]
@@ -365,7 +445,7 @@ mod tests {
             vec!["A".into(), "B".into(), "C".into()],
             vec!["1".into(), "2".into()],
         ];
-        let result = join_multi_onlist(lists);
+        let result: Vec<_> = OnlistRows::new(lists, "multi").unwrap().collect();
         assert_eq!(result.len(), 3); // max length
         assert_eq!(result[0], "A 1");
         assert_eq!(result[1], "B 2");
@@ -375,27 +455,26 @@ mod tests {
     #[test]
     fn test_join_multi_empty() {
         let lists: Vec<Vec<String>> = vec![];
-        let result = join_multi_onlist(lists);
+        let result: Vec<_> = OnlistRows::new(lists, "multi").unwrap().collect();
         assert!(result.is_empty());
     }
 
     #[test]
     fn test_join_onlist_contents_dispatches() {
         let lists = vec![vec!["A".into(), "B".into()], vec!["1".into(), "2".into()]];
-        let product = join_onlist_contents(lists.clone(), "product");
-        assert_eq!(product.len(), 4);
-
-        let multi = join_onlist_contents(lists, "multi");
-        assert_eq!(multi.len(), 2);
-
-        let unknown = join_onlist_contents(vec![], "invalid");
-        assert!(unknown.is_empty());
+        let product: Vec<_> = OnlistRows::new(lists.clone(), "product").unwrap().collect();
+        assert_eq!(product, ["A1", "A2", "B1", "B2"]);
+        let multi: Vec<_> = OnlistRows::new(lists, "multi").unwrap().collect();
+        assert_eq!(multi, ["A 1", "B 2"]);
+        assert!(OnlistRows::new(vec![], "invalid").is_err());
     }
 
     #[test]
     fn test_get_onlists_by_region_type_errors_when_matches_span_reads() {
         let spec = crate::utils::load_spec(&std::path::PathBuf::from("tests/fixtures/spec.yaml"));
-        let err = get_onlists(&spec, "rna", "region-type", Some("barcode")).unwrap_err();
+        let err = get_onlists(&spec, "rna", "region-type", Some("barcode"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("matches regions in multiple reads"));
         assert!(err.contains("rna_R1"));
         assert!(err.contains("rna_R2"));
@@ -458,7 +537,9 @@ mod tests {
         let spec = crate::utils::load_spec(&std::path::PathBuf::from(
             "tests/fixtures/onlist_ambiguous_region_type/spec.yaml",
         ));
-        let err = get_onlists(&spec, "rna", "region-type", Some("barcode")).unwrap_err();
+        let err = get_onlists(&spec, "rna", "region-type", Some("barcode"))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("matches regions in multiple reads"));
         assert!(err.contains("rna_read_1"));
         assert!(err.contains("rna_read_2"));
@@ -467,7 +548,7 @@ mod tests {
     #[test]
     fn test_get_onlist_urls_prefers_local_url() {
         let base = PathBuf::from("/tmp/spec-root");
-        let onlists = vec![Onlist::new(
+        let onlist = Onlist::new(
             "ol1".into(),
             "display.txt".into(),
             "txt".into(),
@@ -475,10 +556,10 @@ mod tests {
             "nested/whitelist.txt".into(),
             "local".into(),
             String::new(),
-        )];
+        );
 
-        let urls = get_onlist_urls(&onlists, &base);
-        assert_eq!(urls[0].url, "/tmp/spec-root/nested/whitelist.txt");
+        let url = onlist_url(&onlist, &base, None).unwrap();
+        assert_eq!(url, "/tmp/spec-root/nested/whitelist.txt");
     }
 
     #[test]
@@ -501,7 +582,7 @@ mod tests {
         let remote_access = RemoteAccess::anonymous();
 
         let result_path =
-            join_onlists_and_save(&onlists, "product", &output, &root, &remote_access);
+            join_onlists_and_save(&onlists, "product", &output, &root, &remote_access).unwrap();
 
         assert_eq!(result_path, output);
         assert_eq!(std::fs::read_to_string(&output).unwrap(), "AAAA\nCCCC\n");

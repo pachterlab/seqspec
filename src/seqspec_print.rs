@@ -1,5 +1,6 @@
 use crate::auth::RemoteAccess;
 use crate::models::assay::Assay;
+use crate::models::read::Read;
 use crate::models::region::{Region, RegionCoordinate};
 use crate::seqspec_html;
 use crate::seqspec_static_render;
@@ -129,15 +130,29 @@ fn format_libseq(
         .get_libspec(modality)
         .ok_or_else(|| format!("modality '{}' not found", modality))?;
 
-    Ok([
+    Ok(format_strands(
+        modality,
+        &libspec.sequence,
+        positive,
+        negative,
+    ))
+}
+
+pub(crate) fn format_strands(
+    modality: &str,
+    sequence: &str,
+    positive: Vec<String>,
+    negative: Vec<String>,
+) -> String {
+    [
         modality.to_string(),
         "---".to_string(),
         positive.join("\n"),
-        libspec.sequence.clone(),
-        utils::complement_seq(&libspec.sequence),
+        sequence.to_owned(),
+        utils::complement_seq(sequence),
         negative.join("\n"),
     ]
-    .join("\n"))
+    .join("\n")
 }
 
 fn libseq(spec: &Assay, modality: &str) -> Result<(Vec<String>, Vec<String>), String> {
@@ -145,7 +160,14 @@ fn libseq(spec: &Assay, modality: &str) -> Result<(Vec<String>, Vec<String>), St
         .get_libspec(modality)
         .ok_or_else(|| format!("modality '{}' not found", modality))?;
     let seqspec = spec.get_seqspec(modality);
+    strand_lines(&libspec, &seqspec, modality)
+}
 
+pub(crate) fn strand_lines(
+    libspec: &Region,
+    seqspec: &[Read],
+    modality: &str,
+) -> Result<(Vec<String>, Vec<String>), String> {
     let mut positive = Vec::new();
     let mut negative = Vec::new();
 
@@ -163,21 +185,30 @@ fn libseq(spec: &Assay, modality: &str) -> Result<(Vec<String>, Vec<String>), St
 
         let cuts: Vec<RegionCoordinate> = utils::project_regions_to_coordinates(leaves);
         let primer_pos = &cuts[primer_idx];
-        let arrow_len = read.max_len.saturating_sub(1) as usize;
-        let arrow = "-".repeat(arrow_len);
+        let arrow = padding('-', read.max_len.saturating_sub(1))?;
 
         if read.strand == "pos" {
-            let space_len = primer_pos.stop.saturating_sub(1) as usize;
-            let ws = " ".repeat(space_len);
+            let ws = padding(' ', primer_pos.stop.saturating_sub(1))?;
             positive.push(format!("{}|{}>({}) {}", ws, arrow, idx + 1, read.read_id));
-        } else {
-            let space_len = primer_pos.start.saturating_sub(read.max_len) as usize;
-            let ws = " ".repeat(space_len);
+        } else if read.strand == "neg" {
+            let ws = padding(' ', primer_pos.start.saturating_sub(read.max_len))?;
             negative.push(format!("{}<{}|({}) {}", ws, arrow, idx + 1, read.read_id));
         }
     }
 
     Ok((positive, negative))
+}
+
+fn padding(c: char, length: i64) -> Result<String, String> {
+    // A read can extend before position zero. Python repeats strings zero
+    // times for negative lengths; casting that length to usize would wrap.
+    let len = usize::try_from(length.max(0)).map_err(|_| "invalid print width")?;
+    let mut result = String::new();
+    result
+        .try_reserve_exact(len)
+        .map_err(|_| "invalid print width")?;
+    result.extend(std::iter::repeat_n(c, len));
+    Ok(result)
 }
 
 fn print_library_ascii(spec: &Assay) -> String {
@@ -227,6 +258,13 @@ mod tests {
 
     fn dogma_spec() -> Assay {
         load_spec(&PathBuf::from("tests/fixtures/spec.yaml"))
+    }
+
+    #[test]
+    fn ascii_padding_never_wraps_negative_offsets() {
+        assert_eq!(padding(' ', -7).unwrap(), "");
+        assert_eq!(padding('-', 0).unwrap(), "");
+        assert_eq!(padding('-', 3).unwrap(), "---");
     }
 
     #[test]

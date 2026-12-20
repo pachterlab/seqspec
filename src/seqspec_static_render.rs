@@ -549,9 +549,22 @@ fn estimate_label_width_px(text: &str) -> f64 {
 }
 
 fn choose_callout_lane(center: f64, text: &str, lane_ends: &mut [f64]) -> (usize, f64) {
-    let mut text_x = center + 26.0;
-    let gap = 22.0;
-    let label_end = text_x + estimate_label_width_px(text);
+    place_label(
+        center + 26.0,
+        estimate_label_width_px(text),
+        22.0,
+        lane_ends,
+    )
+}
+
+// The SVG backend uses pixels; Matplotlib uses library coordinates.
+pub(crate) fn place_label(
+    mut text_x: f64,
+    width: f64,
+    gap: f64,
+    lane_ends: &mut [f64],
+) -> (usize, f64) {
+    let label_end = text_x + width;
 
     for (lane, lane_end) in lane_ends.iter_mut().enumerate() {
         if text_x >= *lane_end + gap {
@@ -567,7 +580,7 @@ fn choose_callout_lane(center: f64, text: &str, lane_ends: &mut [f64]) -> (usize
         .map(|(idx, _)| idx)
         .unwrap_or(0);
     text_x = lane_ends[lane] + gap;
-    lane_ends[lane] = text_x + estimate_label_width_px(text);
+    lane_ends[lane] = text_x + width;
     (lane, text_x)
 }
 

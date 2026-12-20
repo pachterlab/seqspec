@@ -3,10 +3,12 @@
 This module provides functionality to convert seqspec files into methods sections.
 """
 
+import json as _json
 import os
 from argparse import ArgumentParser, Namespace, RawTextHelpFormatter
 from pathlib import Path
 
+from seqspec import _native
 from seqspec.Assay import Assay
 from seqspec.Read import File, Read
 from seqspec.Region import Region
@@ -81,87 +83,49 @@ def run_methods(parser: ArgumentParser, args: Namespace) -> None:
         print(methods_text)
 
 
+def _methods_json(obj: Assay | Region) -> str:
+    """Serialize display values without changing the caller's model."""
+    data = obj.model_dump()
+    # JSON would replace SequenceType.FIXED with its value, "fixed".
+    regions = list(data["library_spec"]) if isinstance(obj, Assay) else [data]
+    while regions:
+        region = regions.pop()
+        region["sequence_type"] = str(region["sequence_type"])
+        regions.extend(region["regions"])
+
+    # An explicitly null ID prints as None, not the loader's default "auto-id".
+    protocols = data.get("sequence_protocol")
+    if isinstance(protocols, list):
+        for protocol in protocols:
+            protocol["protocol_id"] = str(protocol["protocol_id"])
+    return _json.dumps(data)
+
+
 def methods(spec: Assay, modality: str) -> str:
     """Generate methods section for spec and modality."""
-    m = f"""Methods
-The {modality} portion of the {spec.name} assay was generated on {spec.date}.
-    """
-    m += format_library_spec(spec, modality)
-    return m
+    core = _native.require("methods", "methods_json")
+    return core.methods_json(_methods_json(spec), modality, include_header=True)
 
 
-# TODO: manage sequence/library protocol/kit for cases where each modality has different protocols/kits
 def format_library_spec(spec: Assay, modality: str) -> str:
     """Format library specification for methods section."""
-    leaves = spec.get_libspec(modality).get_leaves()
-
-    lib_prot = None
-    if isinstance(spec.library_protocol, str):
-        lib_prot = spec.library_protocol
-    elif isinstance(spec.library_protocol, list):
-        for i in spec.library_protocol:
-            if i.modality == modality:
-                lib_prot = i.protocol_id
-
-    lib_kit = None
-    if isinstance(spec.library_kit, str):
-        lib_kit = spec.library_kit
-    elif isinstance(spec.library_kit, list):
-        for i in spec.library_kit:
-            if i.modality == modality:
-                lib_kit = i.kit_id
-
-    seq_prot = None
-    if isinstance(spec.sequence_protocol, str):
-        seq_prot = spec.sequence_protocol
-    elif isinstance(spec.sequence_protocol, list):
-        for i in spec.sequence_protocol:
-            if i.modality == modality:
-                seq_prot = i.protocol_id
-
-    seq_kit = None
-    if isinstance(spec.sequence_kit, str):
-        seq_kit = spec.sequence_kit
-    elif isinstance(spec.sequence_kit, list):
-        for i in spec.sequence_kit:
-            if i.modality == modality:
-                seq_kit = i.kit_id
-
-    s = f"""
-Libary structure\n
-The library was generated using the {lib_prot} library protocol and {lib_kit} library kit. The library contains the following elements:\n
-"""
-    for idx, r in enumerate(leaves, 1):
-        s += format_region(r, idx)
-    s += f"""
-\nSequence structure\n
-The library was sequenced on a {seq_prot} using the {seq_kit} sequencing kit. The library was sequenced using the following configuration:\n
-"""
-    reads = spec.get_seqspec(modality)
-    for idx, r in enumerate(reads, 1):
-        s += format_read(r, idx)
-    return s
+    core = _native.require("methods", "methods_json")
+    return core.methods_json(_methods_json(spec), modality, include_header=False)
 
 
 def format_region(region: Region, idx: int = 1) -> str:
     """Format region for methods section."""
-    s = f"{idx}. {region.name}: {region.min_len}-{region.max_len}bp {region.sequence_type} sequence ({region.sequence})"
-    if region.onlist:
-        s += f", onlist file: {region.onlist.filename}.\n"
-    else:
-        s += ".\n"
-    return s
+    core = _native.require("methods", "methods_region")
+    return core.methods_region(_methods_json(region), str(idx))
 
 
 def format_read(read: Read, idx: int = 1) -> str:
     """Format read for methods section."""
-    s = f"- {read.name}: {read.max_len} cycles on the {'positive' if read.strand == 'pos' else 'negative'} strand using the {read.primer_id} primer. The following files contain the sequences in Read {idx}:\n"
-    if read.files:
-        for idx, f in enumerate(read.files, 1):
-            s += "  " + format_read_file(f, idx)
-    return s
+    core = _native.require("methods", "methods_read")
+    return core.methods_read(read.model_dump_json(), str(idx))
 
 
 def format_read_file(file: File, idx: int = 1) -> str:
     """Format read file for methods section."""
-    return f"- File {idx}: {file.filename}\n"
+    core = _native.require("methods", "methods_file")
+    return core.methods_file(file.filename, str(idx))

@@ -3,7 +3,6 @@ import io
 import json
 import logging
 import os
-import re
 from pathlib import Path
 from typing import IO, Any, Dict, List, Optional, Tuple, Union
 
@@ -45,38 +44,47 @@ KNOWN_TAGS = [
     "!Region",
 ]
 
-# Regex pattern to match known tags in all common positions
-TAG_PATTERN = re.compile(
-    r"""(?x)  # verbose mode
-    (^|\s|:)      # start of line, whitespace, or mapping colon
-    ("""
-    + "|".join(re.escape(tag) for tag in KNOWN_TAGS)
-    + r""")
-    (?=\s|$|[:\[\]{},])  # followed by space, end of line, or YAML structure characters
-    """
+
+def strip_yaml_tags(yaml_str: str) -> str:
+    """Strip legacy object tags, preserving text inside YAML scalars."""
+    if "!" not in yaml_str:
+        return yaml_str
+
+    parts = []
+    offset = 0
+    for token in yaml.scan(yaml_str, Loader=yaml.SafeLoader):
+        if not isinstance(token, yaml.tokens.TagToken):
+            continue
+        start, end = token.start_mark.index, token.end_mark.index
+        if yaml_str[start:end] in KNOWN_TAGS:
+            parts.append(yaml_str[offset:start])
+            offset = end
+    parts.append(yaml_str[offset:])
+    return "".join(parts)
+
+
+class _SpecLoader(yaml.SafeLoader):
+    """Load dates as written so the schema can validate them as strings."""
+
+
+_SpecLoader.add_constructor(
+    "tag:yaml.org,2002:timestamp", yaml.SafeLoader.construct_scalar
 )
 
 
-def strip_yaml_tags(yaml_str: str) -> str:
-    """
-    Removes known YAML tags from anywhere in the input YAML text.
-    """
-    return TAG_PATTERN.sub(r"\1", yaml_str)
+def _load_yaml(raw: str):
+    return yaml.load(strip_yaml_tags(raw), Loader=_SpecLoader)
 
 
 def safe_load_strip_tags(stream: Union[str, Path, IO]) -> dict:
-    """
-    Reads a YAML string or file-like object, strips known YAML tags,
-    and safely loads it using yaml.safe_load().
-    """
+    """Safely load a YAML file or stream, including legacy object tags."""
     if isinstance(stream, (str, Path)):
         with open(stream, "r") as f:
             raw = f.read()
     else:
         raw = stream.read()
 
-    cleaned = strip_yaml_tags(raw)
-    return yaml.safe_load(cleaned)
+    return _load_yaml(raw)
 
 
 def format_pydantic_validation_object(error_path: str) -> str:
@@ -142,7 +150,7 @@ def _load_spec_from_bytes(
         with gzip.open(io.BytesIO(payload), "rt") as stream:
             data_dict = safe_load_strip_tags(stream)
     else:
-        data_dict = yaml.safe_load(strip_yaml_tags(payload.decode("utf-8")))
+        data_dict = _load_yaml(payload.decode("utf-8"))
 
     if strict:
         try:
@@ -222,19 +230,17 @@ def load_regions(
                     data = safe_load_strip_tags(stream)
         else:
             # Treat as raw YAML/JSON content
-            cleaned = strip_yaml_tags(str(regions_source))
-            data = yaml.safe_load(cleaned)
+            data = _load_yaml(str(regions_source))
     else:
         data = safe_load_strip_tags(regions_source)
 
     # Normalize to list of items
     if isinstance(data, dict):
-        items = data.get("regions", [])
-        # Allow single-region dicts as a convenience
-        if items == [] and any(
-            k in data for k in ("region_id", "region_type", "sequence_type")
-        ):
+        # A single joined region also has a "regions" key. Keep its parent.
+        if any(k in data for k in ("region_id", "region_type", "sequence_type")):
             items = [data]
+        else:
+            items = data.get("regions", [])
     elif isinstance(data, list):
         items = data
     else:
@@ -277,8 +283,7 @@ def load_reads(
                     data = safe_load_strip_tags(stream)
         else:
             # Treat as raw YAML/JSON content
-            cleaned = strip_yaml_tags(str(reads_source))
-            data = yaml.safe_load(cleaned)
+            data = _load_yaml(str(reads_source))
     else:
         data = safe_load_strip_tags(reads_source)
 
@@ -321,8 +326,7 @@ def _load_generic_items(
                 with open(source, "r") as stream:  # type: ignore[arg-type]
                     return safe_load_strip_tags(stream)
         else:
-            cleaned = strip_yaml_tags(str(source))
-            return yaml.safe_load(cleaned)
+            return _load_yaml(str(source))
     else:
         return safe_load_strip_tags(source)
 
@@ -527,7 +531,8 @@ def write_pydantic_to_file_or_stdout(
 
 def yield_onlist_contents(stream):
     for line in stream:
-        yield line.strip().split()[0]
+        if fields := line.split(maxsplit=1):
+            yield fields[0]
 
 
 def local_resource_url(url: str, filename: str, resource: str) -> str:
@@ -542,19 +547,12 @@ def local_onlist_locator(onlist: Onlist) -> str:
 
 def read_local_list(onlist: Onlist, base_path: str = "") -> List[str]:
     filename = os.path.join(base_path, local_onlist_locator(onlist))
-    stream = open(filename, "rb")
-    # do we need to decompress?
-    if filename.endswith(".gz"):
-        stream = gzip.GzipFile(fileobj=stream)
-
-    # convert to text stream
-    stream = io.TextIOWrapper(stream)
-
-    results = []
-    for i in yield_onlist_contents(stream):
-        results.append(i)
-    stream.close()
-    return results
+    if not filename.endswith(".gz") and not os.path.exists(filename):
+        if os.path.isfile(filename + ".gz"):
+            filename += ".gz"
+    opener = gzip.open if filename.endswith(".gz") else open
+    with opener(filename, "rt") as stream:
+        return list(yield_onlist_contents(stream))
 
 
 def read_remote_list(

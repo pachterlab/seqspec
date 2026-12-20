@@ -1,12 +1,17 @@
-import json
+"""Python interface to the Rust info command."""
+
+import json  # noqa: F401 - preserve the module-level import
 import os
 from argparse import ArgumentParser, Namespace, RawTextHelpFormatter
 from pathlib import Path
 from typing import Dict
 
+from seqspec import _native
 from seqspec.Assay import Assay
-from seqspec.region_type import region_type_display
+from seqspec.region_type import region_type_display  # noqa: F401 (public import)
 from seqspec.utils import is_remote_source, load_spec
+
+_KEYS = ("modalities", "meta", "sequence_spec", "library_spec")
 
 
 def setup_info_args(parser) -> ArgumentParser:
@@ -30,7 +35,7 @@ seqspec info -f json -k sequence_spec spec.yaml # Get sequence spec in json form
     subparser.add_argument(
         "yaml", help="Path or URL to sequencing specification YAML", type=str
     )
-    choices = ["modalities", "meta", "sequence_spec", "library_spec"]
+    choices = _KEYS
     subparser.add_argument(
         "-k",
         "--key",
@@ -114,17 +119,10 @@ def seqspec_info(spec: Assay, key: str) -> Dict:
     Raises:
         KeyError: If the requested key is not supported
     """
-    INFO_FUNCS = {
-        "modalities": seqspec_info_modalities,
-        "meta": seqspec_info_meta,
-        "sequence_spec": seqspec_info_sequence_spec,
-        "library_spec": seqspec_info_library_spec,
-    }
-    if key not in INFO_FUNCS:
-        raise KeyError(
-            f"Unsupported info key: {key}. Must be one of {list(INFO_FUNCS.keys())}"
-        )
-    return INFO_FUNCS[key](spec)
+    if key not in _KEYS:
+        raise KeyError(f"Unsupported info key: {key}. Must be one of {list(_KEYS)}")
+    core = _native.require("info", "info")
+    return {key: core.info(spec, key)}
 
 
 def format_info(info: Dict, key: str, fmt: str = "tab") -> str:
@@ -141,17 +139,12 @@ def format_info(info: Dict, key: str, fmt: str = "tab") -> str:
     Raises:
         KeyError: If the requested key is not supported
     """
-    FORMAT_FUNCS = {
-        "modalities": format_modalities,
-        "meta": format_meta,
-        "sequence_spec": format_sequence_spec,
-        "library_spec": format_library_spec,
-    }
-    if key not in FORMAT_FUNCS:
-        raise KeyError(
-            f"Unsupported format key: {key}. Must be one of {list(FORMAT_FUNCS.keys())}"
-        )
-    return FORMAT_FUNCS[key](info, fmt)
+    if key not in _KEYS:
+        raise KeyError(f"Unsupported format key: {key}. Must be one of {list(_KEYS)}")
+    if fmt not in ("tab", "json"):
+        return ""
+    core = _native.require("info", "format_info")
+    return core.format_info(info[key], key, fmt)
 
 
 def seqspec_info_meta(spec: Assay) -> Dict:
@@ -163,11 +156,7 @@ def seqspec_info_meta(spec: Assay) -> Dict:
     Returns:
         Dictionary containing meta information
     """
-    sd = spec.model_dump()
-    del sd["library_spec"]
-    del sd["sequence_spec"]
-    del sd["modalities"]
-    return {"meta": sd}
+    return seqspec_info(spec, "meta")
 
 
 def seqspec_info_library_spec(spec: Assay) -> Dict:
@@ -179,14 +168,7 @@ def seqspec_info_library_spec(spec: Assay) -> Dict:
     Returns:
         Dictionary containing library specifications by modality
     """
-    modalities = spec.list_modalities()
-    result = {}
-    for m in modalities:
-        libspec = spec.get_libspec(m)
-        leaves = libspec.get_leaves()
-        r = leaves if leaves else []
-        result[m] = [i.model_dump() for i in r]
-    return {"library_spec": result}
+    return seqspec_info(spec, "library_spec")
 
 
 def seqspec_info_sequence_spec(spec: Assay) -> Dict:
@@ -198,7 +180,7 @@ def seqspec_info_sequence_spec(spec: Assay) -> Dict:
     Returns:
         Dictionary containing sequence specifications
     """
-    return {"sequence_spec": [i.model_dump() for i in spec.sequence_spec]}
+    return seqspec_info(spec, "sequence_spec")
 
 
 def seqspec_info_modalities(spec: Assay) -> Dict:
@@ -210,7 +192,7 @@ def seqspec_info_modalities(spec: Assay) -> Dict:
     Returns:
         Dictionary containing list of modalities
     """
-    return {"modalities": spec.list_modalities()}
+    return seqspec_info(spec, "modalities")
 
 
 def format_meta(info: Dict, fmt: str = "tab") -> str:
@@ -223,11 +205,7 @@ def format_meta(info: Dict, fmt: str = "tab") -> str:
     Returns:
         Formatted string
     """
-    if fmt == "tab":
-        return "\t".join(str(v) for v in info["meta"].values())
-    elif fmt == "json":
-        return json.dumps(info["meta"], sort_keys=False, indent=4)
-    return ""
+    return format_info(info, "meta", fmt)
 
 
 def format_modalities(info: Dict, fmt: str = "tab") -> str:
@@ -240,11 +218,7 @@ def format_modalities(info: Dict, fmt: str = "tab") -> str:
     Returns:
         Formatted string
     """
-    if fmt == "tab":
-        return "\t".join(info["modalities"])
-    elif fmt == "json":
-        return json.dumps(info["modalities"], sort_keys=False, indent=4)
-    return ""
+    return format_info(info, "modalities", fmt)
 
 
 def format_sequence_spec(info: Dict, fmt: str = "tab") -> str:
@@ -257,17 +231,7 @@ def format_sequence_spec(info: Dict, fmt: str = "tab") -> str:
     Returns:
         Formatted string
     """
-    if fmt == "tab":
-        lines = []
-        for r in info["sequence_spec"]:
-            files = ",".join([i["file_id"] for i in r["files"]]) if r["files"] else ""
-            lines.append(
-                f"{r['modality']}\t{r['read_id']}\t{r['strand']}\t{r['min_len']}\t{r['max_len']}\t{r['primer_id']}\t{r['name']}\t{files}"
-            )
-        return "\n".join(lines)
-    elif fmt == "json":
-        return json.dumps(info["sequence_spec"], sort_keys=False, indent=4)
-    return ""
+    return format_info(info, "sequence_spec", fmt)
 
 
 def format_library_spec(info: Dict, fmt: str = "tab") -> str:
@@ -280,16 +244,4 @@ def format_library_spec(info: Dict, fmt: str = "tab") -> str:
     Returns:
         Formatted string
     """
-    if fmt == "tab":
-        lines = []
-        for modality, regions in info["library_spec"].items():
-            for r in regions:
-                file = r["onlist"]["filename"] if r["onlist"] else None
-                region_type = region_type_display(r["region_type"])
-                lines.append(
-                    f"{modality}\t{r['region_id']}\t{region_type}\t{r['name']}\t{r['sequence_type']}\t{r['sequence']}\t{r['min_len']}\t{r['max_len']}\t{file}"
-                )
-        return "\n".join(lines)
-    elif fmt == "json":
-        return json.dumps(info["library_spec"], sort_keys=False, indent=4)
-    return ""
+    return format_info(info, "library_spec", fmt)

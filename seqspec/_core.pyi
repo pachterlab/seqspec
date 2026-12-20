@@ -1,246 +1,155 @@
-from typing import List, Optional, Tuple, Union
+"""Private native calls. Import the public functions from the Python modules."""
 
-RegionTypeValue = Union[str, List[str]]
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+from typing import Any
 
-class File:
-    file_id: str
-    filename: str
-    filetype: str
-    filesize: int
-    url: str
-    urltype: str
-    md5: str
+from seqspec.Assay import Assay
+from seqspec.auth import AuthProfile
+from seqspec.File import File
+from seqspec.Read import Read
+from seqspec.Region import Region
 
-    def __init__(
-        self,
-        file_id: str,
-        filename: str,
-        filetype: str,
-        filesize: int,
-        url: str,
-        urltype: str,
-        md5: str,
-    ) -> None: ...
-    @staticmethod
-    def from_json(json_str: str) -> "File": ...
-    def to_json(self) -> str: ...
-
-class Onlist:
-    file_id: str
-    filename: str
-    filetype: str
-    filesize: int
-    url: str
-    urltype: str
-    md5: str
-
-    def __init__(
-        self,
-        file_id: str,
-        filename: str,
-        filetype: str,
-        filesize: int,
-        url: str,
-        urltype: str,
-        md5: str,
-    ) -> None: ...
-    @staticmethod
-    def from_json(json_str: str) -> "Onlist": ...
-    def to_json(self) -> str: ...
-
-class Read:
-    read_id: str
-    name: str
-    modality: str
-    primer_id: str
-    min_len: int
-    max_len: int
-    strand: str
-    files: list[File]
-
-    def __init__(
-        self,
-        read_id: str,
-        name: str,
-        modality: str,
-        primer_id: str,
-        min_len: int,
-        max_len: int,
-        strand: str,
-        files: list[File] = ...,
-    ) -> None: ...
-    @staticmethod
-    def from_json(json_str: str) -> "Read": ...
-    def to_json(self) -> str: ...
-    def update_files(self, files: list[File]) -> None: ...
-    def update_read_by_id(
-        self,
-        read_id: str | None,
-        name: str | None,
-        modality: str | None,
-        primer_id: str | None,
-        min_len: int | None,
-        max_len: int | None,
-        strand: str | None,
-        files: list[File] | None,
-    ) -> None: ...
-    def get_read_by_file_id(self, file_id: str) -> "Read | None": ...
-
-# seqspec/_core.pyi (add alongside File/Onlist/Read)
-
-class Region:
-    region_id: str
-    region_type: RegionTypeValue
-    name: str
-    sequence_type: str
-    sequence: str
-    min_len: int
-    max_len: int
-    onlist: Optional[Onlist]
-    regions: List["Region"]
-
-    def __init__(
-        self,
-        region_id: str,
-        region_type: RegionTypeValue,
-        name: str,
-        sequence_type: str,
-        sequence: str,
-        min_len: int,
-        max_len: int,
-        onlist: Optional[Onlist] = ...,
-        regions: List["Region"] = ...,
-    ) -> None: ...
-    @staticmethod
-    def from_json(json_str: str) -> "Region": ...
-    def to_json(self) -> str: ...
-
-    # Core helpers
-    def get_sequence(self) -> str: ...
-    def get_len(self) -> Tuple[int, int]: ...
-    def update_attr(self) -> None: ...
-
-    # Queries
-    def get_region_by_id(self, region_id: str) -> List["Region"]: ...
-    def get_region_by_region_type(self, region_type: str) -> List["Region"]: ...
-    def get_onlist_regions(self) -> List["Region"]: ...
-    def get_onlist(self) -> Optional[Onlist]: ...
-    def get_leaves(self) -> List["Region"]: ...
-    def get_leaves_with_region_id(self, region_id: str) -> List["Region"]: ...
-    def get_leaf_region_types(self) -> List[str]: ...
-    def to_newick(self) -> str: ...
-
-    # Mutations
-    def update_region(
-        self,
-        region_id: str,
-        region_type: RegionTypeValue,
-        name: str,
-        sequence_type: str,
-        sequence: str,
-        min_len: int,
-        max_len: int,
-        onlist: Optional[Onlist],
-    ) -> None: ...
-    def update_region_by_id(
-        self,
-        target_region_id: str,
-        region_id: Optional[str] = ...,
-        region_type: Optional[RegionTypeValue] = ...,
-        name: Optional[str] = ...,
-        sequence_type: Optional[str] = ...,
-        sequence: Optional[str] = ...,
-        min_len: Optional[int] = ...,
-        max_len: Optional[int] = ...,
-    ) -> None: ...
-
-    # Transforms
-    def reverse(self) -> None: ...
-    def complement(self) -> None: ...
-    def __repr__(self) -> str: ...
-
-# ---- Assay metadata records ----------------------------------------
-class SeqProtocol:
-    protocol_id: str
-    name: str
-    modality: str
-    def __init__(self, protocol_id: str, name: str, modality: str) -> None: ...
-
-class SeqKit:
-    kit_id: str
-    name: str | None
-    modality: str
-    def __init__(self, kit_id: str, name: str | None, modality: str) -> None: ...
-
-class LibProtocol:
-    protocol_id: str
-    name: str
-    modality: str
-    def __init__(self, protocol_id: str, name: str, modality: str) -> None: ...
-
-class LibKit:
-    kit_id: str
-    name: str | None
-    modality: str
-    def __init__(self, kit_id: str, name: str | None, modality: str) -> None: ...
-
-# ---- Assay ----------------------------------------------------------
-
-class Assay:
-    seqspec_version: Optional[str]
-    assay_id: str
-    name: str
-    doi: str
-    date: str
-    description: str
-    modalities: List[str]
-    lib_struct: str
-
-    # lists of typed objects (or None)
-    sequence_protocol: Optional[List[SeqProtocol]]
-    sequence_kit: Optional[List[SeqKit]]
-    library_protocol: Optional[List[LibProtocol]]
-    library_kit: Optional[List[LibKit]]
-
-    # specs
-    sequence_spec: List["Read"]
-    library_spec: List["Region"]
-
-    def __init__(
-        self,
-        assay_id: str,
-        name: str,
-        doi: str,
-        date: str,
-        description: str,
-        modalities: List[str],
-        lib_struct: str,
-        sequence_spec: List["Read"] = ...,
-        library_spec: List["Region"] = ...,
-        sequence_protocol: Optional[List[SeqProtocol]] = ...,
-        sequence_kit: Optional[List[SeqKit]] = ...,
-        library_protocol: Optional[List[LibProtocol]] = ...,
-        library_kit: Optional[List[LibKit]] = ...,
-        seqspec_version: Optional[str] = ...,
-    ) -> None: ...
-
-    # JSON I/O
-    @staticmethod
-    def from_json(json_str: str) -> "Assay": ...
-    def to_json(self) -> str: ...
-
-    # helpers / queries
-    def update_spec(self) -> None: ...
-    def list_modalities(self) -> List[str]: ...
-    def get_libspec(self, modality: str) -> "Region": ...
-    def get_seqspec(self, modality: str) -> List["Read"]: ...
-    def get_read(self, read_id: str) -> "Read": ...
-
-    # mutations
-    def insert_regions(
-        self, regions: List["Region"], modality: str, after: str | None = ...
-    ) -> None: ...
-    def insert_reads(
-        self, reads: List["Read"], modality: str, after: str | None = ...
-    ) -> None: ...
-    def __repr__(self) -> str: ...
+def version(spec: Assay, tool_version: str) -> dict: ...
+def format_version(info: dict) -> str: ...
+def init_assay(
+    assay_type: type[Assay],
+    region_type: type[Region],
+    fields: dict,
+    modalities: list[str],
+) -> Assay: ...
+def upgrade_assay(
+    spec: Assay, version: str, file_type: type[File], normalize: bool
+) -> Assay: ...
+def insert_models(
+    spec: Assay, modality: str, items: list, kind: str, after: str | None = None
+) -> None: ...
+def modify_assay(spec: Assay, modality: str, patches: list, kind: str) -> Assay: ...
+def auth_location(env: Mapping[str, str]) -> tuple[str | None, str, bool]: ...
+def auth_host(url: str, parsed: Any) -> str: ...
+def auth_matches(hosts: list[str], host: str) -> bool: ...
+def auth_profile(
+    profiles: dict[str, AuthProfile], host: str, selected: str | None, path: str
+) -> tuple[str, AuthProfile] | None: ...
+def auth_list(
+    profiles: dict[str, AuthProfile], env: Mapping[str, str]
+) -> list[dict]: ...
+def auth_summary(
+    url: str,
+    host: str,
+    resolved: tuple[str, AuthProfile] | None,
+    env: Mapping[str, str],
+) -> dict: ...
+def auth_credentials(
+    host: str, resolved: tuple[str, AuthProfile] | None, env: Mapping[str, str]
+) -> tuple[str, str] | None: ...
+def auth_render(profiles: dict[str, AuthProfile]) -> str: ...
+def auth_init(
+    name: str,
+    profile: AuthProfile,
+    path: Path,
+    profiles: dict[str, AuthProfile],
+    created: bool,
+) -> tuple[str, dict]: ...
+def library_tree(spec: Assay) -> str: ...
+def strand_lines(spec: Assay, modality: str) -> tuple[list[str], list[str]]: ...
+def format_strands(spec: Assay, modality: str, p: list[str], n: list[str]) -> str: ...
+def sequence_ascii(spec: Assay) -> str: ...
+def print_view(spec: Assay) -> dict: ...
+def modality_view(spec: Assay, modality: str) -> dict: ...
+def walk_regions(
+    regions: list[Region],
+    depth: int,
+    start: int,
+    parent: str | None = None,
+    ids: list[str] | None = None,
+    names: list[str] | None = None,
+) -> tuple[list[dict], list[dict], int]: ...
+def region_node(
+    region: Region,
+    depth: int,
+    parent: str | None,
+    ids: list[str],
+    names: list[str],
+    start: int,
+    end: int,
+) -> dict: ...
+def project_read(lib: Region, read: Read) -> dict | None: ...
+def protocol_rows(entries: Any, modality: str, key: str) -> list[dict]: ...
+def file_row(item: object) -> dict | None: ...
+def html_report(payload_json: str, repo_json: str, version_json: str) -> str: ...
+def escape_script_json(value: str) -> str: ...
+def region_label(region: dict, label: str) -> str: ...
+def short_label(region: dict, text: str) -> bool: ...
+def label_width(text: str) -> float: ...
+def label_lane(center: float, text: str, ends: list[float]) -> tuple[int, float]: ...
+def label_layout(
+    regions: list[dict], label: str, bar_y: float, bar_h: float
+) -> tuple[
+    int,
+    int,
+    tuple[int, int],
+    list[tuple[str, float, tuple[float, float, float] | None]],
+]: ...
+def read_label(read: dict) -> str: ...
+def read_layout(
+    reads: list[dict], above: float, below: float
+) -> tuple[list[tuple[int, float, bool]], float, float]: ...
+def figure_size(n: int, max_short: int) -> tuple[float, int]: ...
+def check_json(
+    assay: str,
+    spec_base: Path | None = None,
+    file_exists: Callable[[str], bool] | None = None,
+) -> str: ...
+def check_region_types_json(assay: str) -> str: ...
+def find_paths(
+    assay: str, selector: str, modality: str, id: str
+) -> list[tuple[str, list[int]]]: ...
+def file_paths(
+    assay: str, modality: str, selector: str, ids: list[str] | None = None
+) -> list[tuple[str, list[tuple[str, list[int]]]]]: ...
+def format_files(
+    columns: bytes,
+    fmt: str,
+    key: str,
+    spec_base: Path | None = None,
+    fullpath: bool = False,
+) -> str: ...
+def onlist_paths(
+    assay: str, modality: str, selector: str, id: str | None = None
+) -> list[list[int]]: ...
+def onlist_url(
+    onlist: str, base_path: Path, output_path: Path | None = None
+) -> str: ...
+def onlist_rows(columns: list[list[str]], fmt: str) -> Iterator[str]: ...
+def save_onlist_rows(columns: list[list[str]], fmt: str, path: Path) -> None: ...
+def index_json(
+    assay: str, modality: str, ids: list[str], selector: str, rev: bool
+) -> str: ...
+def index_select_json(
+    assay: str, modality: str, selector: str, ids: list[str] | None = None
+) -> str: ...
+def format_index(
+    indices: bytes, fmt: str, subregion_type: str | None = None
+) -> str: ...
+def index_non_overlapping(rows: list[list[str]]) -> list[list[bool]]: ...
+def fgbio_operator(values: list[str]) -> str: ...
+def index_relative_json(regions: bytes) -> str: ...
+def index_filter_differences(
+    pairs: list[tuple[list[str], list[str]]], filter: str
+) -> list[bool]: ...
+def index_tool_labels(values: list[list[str]]) -> list[str]: ...
+def format_splitcode_row(
+    obj: str, diffs: bytes, idx: int, rev: bool, complement: bool
+) -> tuple[str, str]: ...
+def split_assay(spec: Assay, assay_type: type[Assay]) -> list[Assay]: ...
+def update_regions(regions: list[Region]) -> None: ...
+def info(spec: Assay, key: str) -> Any: ...
+def format_info(data: object, key: str, fmt: str) -> str: ...
+def methods_json(assay: str, modality: str, include_header: bool) -> str: ...
+def methods_region(region: str, idx: str) -> str: ...
+def methods_read(read: str, idx: str) -> str: ...
+def methods_file(filename: str, idx: str) -> str: ...
+def normalize_region_type(value: str) -> list[str]: ...
+def region_type_matches(values: list[str], query: str) -> bool: ...
+def upgrade_region_type(values: list[str]) -> list[str]: ...

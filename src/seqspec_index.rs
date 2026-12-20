@@ -1,18 +1,18 @@
 use crate::auth::RemoteAccess;
 use crate::utils;
+use indexmap::{IndexMap, IndexSet};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-// use std::str::FromStr;
 
 use crate::models::assay::Assay;
 use crate::models::coordinate::Coordinate;
-use crate::models::file::File;
 use crate::models::region::{Region, RegionCoordinate, RegionCoordinateDifference};
 use crate::models::region_type::RegionTypeValue;
+use crate::seqspec_file::list_files_by_file_id;
 use crate::seqspec_find::find_by_region_id;
 use clap::Args;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[derive(Debug, Args)]
 pub struct IndexArgs {
@@ -103,152 +103,268 @@ pub fn run_index(args: &IndexArgs) {
         std::process::exit(1);
     });
 
-    let ids = args.ids.as_ref().unwrap_or(&Vec::new()).clone();
-
-    let mut index = seqspec_index(&spec, &args.modality, &ids, &args.selector, &args.rev);
+    let ids = args.ids.as_deref().unwrap_or_default();
+    let mut index = try_seqspec_index(&spec, &args.modality, ids, &args.selector, args.rev)
+        .unwrap_or_else(|err| {
+            eprintln!("Cannot build index: {err}");
+            std::process::exit(1);
+        });
     if args.no_overlap {
         index = filter_index_no_overlap(index);
     }
-    let fmt = format_index(&index, &args.tool, &args.subregion_type);
-    // write to output
+    let fmt = try_format_index(&index, &args.tool, args.subregion_type.as_deref()).unwrap_or_else(
+        |err| {
+            eprintln!("Cannot format index: {err}");
+            std::process::exit(1);
+        },
+    );
     if let Some(output) = &args.output {
-        let mut file = fs::File::create(output).unwrap();
-        writeln!(file, "{}", fmt).unwrap();
+        if let Err(err) = fs::File::create(output).and_then(|mut file| writeln!(file, "{fmt}")) {
+            eprintln!("Cannot write index to '{}': {err}", output.display());
+            std::process::exit(1);
+        }
     } else {
         println!("{}", fmt);
     }
 }
 
+/// Build an index for a spec with valid references.
+///
+/// # Panics
+/// Panics on a missing read, primer or region. Use [`try_seqspec_index`] for unvalidated input.
 pub fn seqspec_index(
     spec: &Assay,
     modality: &str,
     ids: &[String],
     idtype: &str,
-    _rev: &bool,
+    rev: &bool,
 ) -> Vec<Coordinate> {
-    match (idtype, ids.is_empty()) {
-        ("file", true) => get_index_by_files(spec, modality),
-        ("read", true) => get_index_by_reads(spec, modality),
-        ("region", true) => get_index_by_regions(spec, modality),
-        ("file", false) => get_index_by_file_ids(spec, modality, ids),
-        ("region", false) => get_index_by_region_ids(spec, modality, ids),
-        ("read", false) => get_index_by_read_ids(spec, modality, ids),
-        _ => Vec::new(),
+    try_seqspec_index(spec, modality, ids, idtype, *rev).expect("invalid index reference")
+}
+
+/// Build the complete index or return the first mapping error, never a partial index.
+pub fn try_seqspec_index(
+    spec: &Assay,
+    modality: &str,
+    ids: &[String],
+    idtype: &str,
+    rev: bool,
+) -> Result<Vec<Coordinate>, String> {
+    let mut indices = select_index(spec, modality, idtype, (!ids.is_empty()).then_some(ids))
+        .map_err(|err| match err {
+            IndexError::Modality => format!("Modality '{modality}' not found"),
+            IndexError::Region(id) => format!("Region '{id}' not found in modality '{modality}'"),
+            IndexError::Read(id, err) => format!("Read '{id}': {}", err.message(modality, &id)),
+        })?;
+    if rev {
+        for index in &mut indices {
+            index.rcv.reverse();
+        }
+    }
+    Ok(indices)
+}
+
+#[derive(Debug)]
+pub(crate) enum IndexError {
+    Modality,
+    Region(String),
+    Read(String, utils::ReadMappingError),
+}
+
+// The by-ID helpers distinguish an empty selection from an unfiltered query.
+pub(crate) fn select_index(
+    spec: &Assay,
+    modality: &str,
+    selector: &str,
+    ids: Option<&[String]>,
+) -> Result<Vec<Coordinate>, IndexError> {
+    match (selector, ids) {
+        ("file", None) => get_index_by_files(spec, modality),
+        ("read", None) => get_index_by_reads(spec, modality),
+        ("region", None) => get_index_by_regions(spec, modality),
+        ("file", Some(ids)) => get_index_by_file_ids(spec, modality, ids),
+        ("region", Some(ids)) => get_index_by_region_ids(spec, modality, ids),
+        ("read", Some(ids)) => get_index_by_read_ids(spec, modality, ids),
+        _ => Ok(Vec::new()),
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum FormatError {
+    #[error("{0}")]
+    Missing(&'static str),
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("Subtraction is not defined.")]
+    Overlap,
+}
+
+/// Format an index known to be compatible with the requested tool.
+/// Use try_format_index for unvalidated inputs.
 pub fn format_index(index: &[Coordinate], tool: &str, subregion_type: &Option<String>) -> String {
-    match tool {
-        "chromap" => format_chromap(index),
-        "fgbio" => format_fgbio(index),
-        "kb" => format_kallisto_bus(index),
-        "kb-single" => format_kallisto_bus_force_single(index),
-        "relative" => format_relative(index),
-        "seqkit" => format_seqkit_subseq(index, subregion_type.as_deref()),
+    match try_format_index(index, tool, subregion_type.as_deref()) {
+        Ok(output) => output,
+        Err(FormatError::Missing(_)) => String::new(),
+        Err(err) => panic!("{err}"),
+    }
+}
+
+pub fn try_format_index(
+    index: &[Coordinate],
+    tool: &str,
+    subregion_type: Option<&str>,
+) -> Result<String, FormatError> {
+    Ok(match tool {
+        "chromap" => format_chromap(index)?,
+        "fgbio" => index
+            .iter()
+            .map(format_fgbio_read_structure)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(FormatError::Unsupported)?
+            .join(" "),
+        "kb" | "kb-single" => format_kallisto_bus(index, tool == "kb-single"),
+        "relative" => format_relative(index)?,
+        "seqkit" => format_seqkit_subseq(index, subregion_type)?,
         "simpleaf" => format_simpleaf(index),
-        "starsolo" => format_starsolo(index),
-        "splitcode" => format_splitcode(index),
+        "starsolo" => format_starsolo(index)?,
+        "splitcode" => format_splitcode(index)?,
         "tab" => format_tab(index),
         "zumis" => format_zumis(index),
         _ => String::new(),
-    }
+    })
 }
 
-// Declarations (implemented below)
-fn get_index_by_files(spec: &Assay, modality: &str) -> Vec<Coordinate> {
-    let mut all_files: Vec<File> = Vec::new();
-    for r in spec.get_seqspec(modality) {
-        for f in r.files {
-            all_files.push(f);
-        }
-    }
-    let file_ids: Vec<String> = all_files.into_iter().map(|f| f.file_id).collect();
+fn get_index_by_files(spec: &Assay, modality: &str) -> Result<Vec<Coordinate>, IndexError> {
+    let file_ids: Vec<_> = spec
+        .sequence_spec
+        .iter()
+        .filter(|r| r.modality == modality)
+        .flat_map(|r| &r.files)
+        .map(|f| f.file_id.clone())
+        .collect();
     get_index_by_file_ids(spec, modality, &file_ids)
 }
-fn get_index_by_reads(spec: &Assay, modality: &str) -> Vec<Coordinate> {
-    let read_ids: Vec<String> = spec
-        .get_seqspec(modality)
+
+fn get_index_by_reads(spec: &Assay, modality: &str) -> Result<Vec<Coordinate>, IndexError> {
+    spec.sequence_spec
+        .iter()
+        .filter(|r| r.modality == modality)
+        .map(|r| get_coordinate_by_read_id(spec, modality, &r.read_id))
+        .collect()
+}
+
+fn get_index_by_regions(spec: &Assay, modality: &str) -> Result<Vec<Coordinate>, IndexError> {
+    let i = spec
+        .library_index(modality)
+        .map_err(|_| IndexError::Modality)?;
+    get_index_by_region_ids(
+        spec,
+        modality,
+        std::slice::from_ref(&spec.library_spec[i].region_id),
+    )
+}
+
+fn get_index_by_file_ids(
+    spec: &Assay,
+    modality: &str,
+    file_ids: &[String],
+) -> Result<Vec<Coordinate>, IndexError> {
+    // File positions follow read declaration order, not the order of the query.
+    list_files_by_file_id(spec, modality, file_ids)
         .into_iter()
-        .map(|r| r.read_id)
-        .collect();
-    get_index_by_read_ids(spec, modality, &read_ids)
-}
-fn get_index_by_regions(spec: &Assay, modality: &str) -> Vec<Coordinate> {
-    let rgn = spec.get_libspec(modality).expect("Modality not found");
-    get_index_by_region_ids(spec, modality, &[rgn.region_id])
-}
-fn get_index_by_file_ids(spec: &Assay, modality: &str, file_ids: &[String]) -> Vec<Coordinate> {
-    let files_map = list_files_by_file_id(spec, modality, file_ids);
-    let mut indices: Vec<Coordinate> = Vec::new();
-    for (read_id, files) in files_map {
-        let mut coord = get_coordinate_by_read_id(spec, modality, &read_id);
-        if let Some(first) = files.first() {
-            coord.query_id = first.file_id.clone();
-            coord.query_name = first.filename.clone();
+        .filter_map(|(id, files)| Some((id, files.into_iter().next()?)))
+        .map(|(id, file)| {
+            let mut coord = get_coordinate_by_read_id(spec, modality, &id)?;
+            coord.query_id = file.file_id;
+            coord.query_name = file.filename;
             coord.query_type = "File".to_string();
-        }
-        indices.push(coord);
-    }
-    indices
+            Ok(coord)
+        })
+        .collect()
 }
-fn get_index_by_region_ids(spec: &Assay, modality: &str, region_ids: &[String]) -> Vec<Coordinate> {
-    let mut indices: Vec<Coordinate> = Vec::new();
-    for id in region_ids {
-        let coord = get_coordinate_by_region_id(spec, modality, id);
-        indices.push(coord);
-    }
-    indices
+
+fn get_index_by_region_ids(
+    spec: &Assay,
+    modality: &str,
+    region_ids: &[String],
+) -> Result<Vec<Coordinate>, IndexError> {
+    region_ids
+        .iter()
+        .map(|id| get_coordinate_by_region_id(spec, modality, id))
+        .collect()
 }
-fn get_index_by_read_ids(spec: &Assay, modality: &str, read_ids: &[String]) -> Vec<Coordinate> {
-    let mut indices: Vec<Coordinate> = Vec::new();
-    for id in read_ids {
-        let coord = get_coordinate_by_read_id(spec, modality, id);
-        indices.push(coord);
-    }
-    indices
+
+fn get_index_by_read_ids(
+    spec: &Assay,
+    modality: &str,
+    read_ids: &[String],
+) -> Result<Vec<Coordinate>, IndexError> {
+    read_ids
+        .iter()
+        .map(|id| get_coordinate_by_read_id(spec, modality, id))
+        .collect()
 }
-fn get_coordinate_by_region_id(spec: &Assay, modality: &str, region_id: &str) -> Coordinate {
-    let regions = find_by_region_id(spec, modality, region_id);
-    let rgn = regions.first().expect("Region not found").clone();
+
+fn get_coordinate_by_region_id(
+    spec: &Assay,
+    modality: &str,
+    region_id: &str,
+) -> Result<Coordinate, IndexError> {
+    let rgn = find_by_region_id(spec, modality, region_id)
+        .into_iter()
+        .next()
+        .ok_or_else(|| IndexError::Region(region_id.to_owned()))?;
     let leaves: Vec<Region> = rgn.get_leaves();
     let cuts: Vec<RegionCoordinate> = utils::project_regions_to_coordinates(leaves);
-    Coordinate {
+    Ok(Coordinate {
         query_id: rgn.region_id,
         query_name: rgn.name,
         query_type: "Region".to_string(),
         rcv: cuts,
         strand: "pos".to_string(),
-    }
+    })
 }
-fn get_coordinate_by_read_id(spec: &Assay, modality: &str, read_id: &str) -> Coordinate {
-    let (read, rgns) =
-        utils::map_read_id_to_regions(spec, modality, read_id).expect("read mapping failed");
+
+fn get_coordinate_by_read_id(
+    spec: &Assay,
+    modality: &str,
+    read_id: &str,
+) -> Result<Coordinate, IndexError> {
+    let (read, rgns) = utils::try_map_read_id_to_regions(spec, modality, read_id)
+        .map_err(|err| IndexError::Read(read_id.to_owned(), err))?;
     let rcs: Vec<RegionCoordinate> = utils::project_regions_to_coordinates(rgns);
     let new_rcs: Vec<RegionCoordinate> = utils::itx_read(rcs, 0, read.max_len);
-    Coordinate {
+    Ok(Coordinate {
         query_id: read.read_id,
         query_name: read.name,
         query_type: "Read".to_string(),
         rcv: new_rcs,
         strand: read.strand,
-    }
+    })
 }
+// Return one flag per cut so Python can keep the original coordinate objects.
+pub(crate) fn non_overlapping<'a>(
+    rows: impl Iterator<Item = impl Iterator<Item = &'a str>>,
+) -> Vec<Vec<bool>> {
+    let mut seen = HashSet::new();
+    rows.map(|ids| ids.map(|id| seen.insert(id)).collect())
+        .collect()
+}
+
 fn filter_index_no_overlap(mut indices: Vec<Coordinate>) -> Vec<Coordinate> {
-    let mut seen: HashSet<String> = HashSet::new();
-    for idx in &mut indices {
-        let mut new_rcv: Vec<RegionCoordinate> = Vec::new();
-        for rgn in idx.rcv.iter() {
-            let rid = rgn.region.region_id.clone();
-            if !seen.contains(&rid) {
-                new_rcv.push(rgn.clone());
-                seen.insert(rid);
-            }
-        }
-        idx.rcv = new_rcv;
+    let masks = non_overlapping(
+        indices
+            .iter()
+            .map(|c| c.rcv.iter().map(|r| r.region.region_id.as_str())),
+    );
+    for (coord, mask) in indices.iter_mut().zip(masks) {
+        let mut flags = mask.into_iter();
+        coord.rcv.retain(|_| flags.next() == Some(true));
     }
     indices
 }
-fn fgbio_operator(region_type: &RegionTypeValue) -> Result<char, String> {
+
+pub(crate) fn fgbio_operator(region_type: &RegionTypeValue) -> Result<char, String> {
     let rt = region_type.to_uppercase();
     if region_type.is_cell_or_nucleus_barcode() {
         Ok('C')
@@ -366,56 +482,29 @@ fn format_fgbio_read_structure(coord: &Coordinate) -> Result<String, String> {
         .collect())
 }
 
-fn format_fgbio(indices: &[Coordinate]) -> String {
-    indices
-        .iter()
-        .map(format_fgbio_read_structure)
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap()
-        .join(" ")
-}
-
-fn format_kallisto_bus(indices: &[Coordinate]) -> String {
-    let mut bcs: Vec<String> = Vec::new();
-    let mut umi: Vec<String> = Vec::new();
-    let mut feature: Vec<String> = Vec::new();
-    for (idx, obj) in indices.iter().enumerate() {
-        for cut in &obj.rcv {
-            if cut.region.region_type.is_cell_or_nucleus_barcode() {
-                bcs.push(format!("{},{}{}{}", idx, cut.start, ",", cut.stop));
-            } else if cut.region.region_type.is_molecule_barcode() {
-                umi.push(format!("{},{}{}{}", idx, cut.start, ",", cut.stop));
-            } else if cut.region.region_type.is_feature() {
-                feature.push(format!("{},{}{}{}", idx, cut.start, ",", cut.stop));
-            }
-        }
-    }
-    if umi.is_empty() {
-        umi.push("-1,-1,-1".to_string());
-    }
-    if bcs.is_empty() {
-        bcs.push("-1,-1,-1".to_string());
-    }
-    format!("{}:{}:{}", bcs.join(","), umi.join(","), feature.join(","))
-}
-fn format_kallisto_bus_force_single(indices: &[Coordinate]) -> String {
-    let mut bcs: Vec<String> = Vec::new();
-    let mut umi: Vec<String> = Vec::new();
-    let mut feature: Vec<String> = Vec::new();
-    let mut longest_feature: Option<String> = None;
-    let mut max_length: i64 = 0;
+fn format_kallisto_bus(indices: &[Coordinate], force_single: bool) -> String {
+    let mut bcs = Vec::new();
+    let mut umi = Vec::new();
+    let mut features = Vec::new();
+    let mut longest = 0;
     for (idx, coord) in indices.iter().enumerate() {
         for cut in &coord.rcv {
-            if cut.region.region_type.is_cell_or_nucleus_barcode() {
-                bcs.push(format!("{},{}{}{}", idx, cut.start, ",", cut.stop));
-            } else if cut.region.region_type.is_molecule_barcode() {
-                umi.push(format!("{},{}{}{}", idx, cut.start, ",", cut.stop));
-            } else if cut.region.region_type.is_feature() {
-                let length = cut.stop - cut.start;
-                if length > max_length {
-                    max_length = length;
-                    longest_feature = Some(format!("{},{}{}{}", idx, cut.start, ",", cut.stop));
+            let rt = &cut.region.region_type;
+            let position = || format!("{idx},{},{}", cut.start, cut.stop);
+            if rt.is_cell_or_nucleus_barcode() {
+                bcs.push(position());
+            } else if rt.is_molecule_barcode() {
+                umi.push(position());
+            } else if rt.is_feature() {
+                if force_single {
+                    let length = cut.stop - cut.start;
+                    if length <= longest {
+                        continue;
+                    }
+                    longest = length;
+                    features.clear();
                 }
+                features.push(position());
             }
         }
     }
@@ -425,26 +514,27 @@ fn format_kallisto_bus_force_single(indices: &[Coordinate]) -> String {
     if bcs.is_empty() {
         bcs.push("-1,-1,-1".to_string());
     }
-    if let Some(lf) = longest_feature {
-        feature.push(lf);
-    }
-    format!("{}:{}:{}", bcs.join(","), umi.join(","), feature.join(","))
+    format!("{}:{}:{}", bcs.join(","), umi.join(","), features.join(","))
 }
-fn format_seqkit_subseq(indices: &[Coordinate], subregion_type: Option<&str>) -> String {
-    if indices.is_empty() {
-        return String::new();
-    }
-    let coord = &indices[0];
-    let mut x = String::new();
-    if let Some(srt) = subregion_type {
-        for cut in &coord.rcv {
-            if cut.region.region_type.matches(srt) {
-                x = format!("{}:{}\n", cut.start + 1, cut.stop);
-            }
-        }
-    }
-    x
+
+fn format_seqkit_subseq(
+    indices: &[Coordinate],
+    subregion_type: Option<&str>,
+) -> Result<String, FormatError> {
+    let coord = indices.first().ok_or(FormatError::Missing(
+        "seqkit requires at least one coordinate",
+    ))?;
+    let cut = subregion_type.and_then(|srt| {
+        coord
+            .rcv
+            .iter()
+            .rfind(|cut| cut.region.region_type.matches(srt))
+    });
+    Ok(cut
+        .map(|cut| format!("{}:{}\n", cut.start + 1, cut.stop))
+        .unwrap_or_default())
 }
+
 fn format_tab(indices: &[Coordinate]) -> String {
     let mut x = String::new();
     for coord in indices {
@@ -464,7 +554,7 @@ fn format_tab(indices: &[Coordinate]) -> String {
     }
     x
 }
-fn format_starsolo(indices: &[Coordinate]) -> String {
+fn format_starsolo(indices: &[Coordinate]) -> Result<String, FormatError> {
     let mut bcs: Vec<String> = Vec::new();
     let mut umi: Vec<String> = Vec::new();
     for coord in indices {
@@ -485,9 +575,11 @@ fn format_starsolo(indices: &[Coordinate]) -> String {
         }
     }
     if let (Some(bc), Some(u)) = (bcs.first(), umi.first()) {
-        format!("--soloType CB_UMI_Simple {} {}", bc, u)
+        Ok(format!("--soloType CB_UMI_Simple {bc} {u}"))
     } else {
-        String::new()
+        Err(FormatError::Missing(
+            "starsolo requires a barcode and a UMI",
+        ))
     }
 }
 fn format_simpleaf(indices: &[Coordinate]) -> String {
@@ -530,101 +622,97 @@ fn format_zumis(indices: &[Coordinate]) -> String {
     }
     out
 }
-fn format_chromap(indices: &[Coordinate]) -> String {
-    let mut bc_fqs: Vec<String> = Vec::new();
-    let mut bc_str: Vec<String> = Vec::new();
-    let mut gdna_fqs: Vec<String> = Vec::new();
-    let mut gdna_str: Vec<String> = Vec::new();
+fn format_chromap(indices: &[Coordinate]) -> Result<String, FormatError> {
+    let mut bc_fqs = IndexSet::new();
+    let mut bc_str = Vec::new();
+    let mut gdna_fqs = IndexSet::new();
+    let mut gdna_str = Vec::new();
     for coord in indices {
-        let strand_suffix = if coord.strand == "pos" {
-            String::new()
-        } else {
-            ":-".to_string()
-        };
+        let strand = if coord.strand == "pos" { "" } else { ":-" };
         for cut in &coord.rcv {
             if cut.region.region_type.is_cell_or_nucleus_barcode() {
-                bc_fqs.push(coord.query_id.clone());
-                bc_str.push(format!(
-                    "bc:{}:{}{}",
-                    cut.start,
-                    cut.stop - 1,
-                    strand_suffix
-                ));
+                bc_fqs.insert(&coord.query_id);
+                bc_str.push(format!("bc:{}:{}{strand}", cut.start, cut.stop - 1));
             } else if cut.region.region_type.is_genome() {
-                gdna_fqs.push(coord.query_id.clone());
-                gdna_str.push(format!("{}:{}", cut.start, cut.stop - 1));
-            }
-        }
-    }
-    if bc_fqs.iter().collect::<HashSet<_>>().len() > 1 {
-        panic!("chromap only supports barcodes from one fastq");
-    }
-    if gdna_fqs.iter().collect::<HashSet<_>>().len() > 2 {
-        panic!("chromap only supports genomic dna from two fastqs");
-    }
-    let barcode_fq = bc_fqs.first().cloned().unwrap_or_default();
-    let dedup_gdna_fqs = {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut out: Vec<String> = Vec::new();
-        for r in &gdna_fqs {
-            if !seen.contains(r) {
-                out.push(r.clone());
-                seen.insert(r.clone());
-            }
-        }
-        out
-    };
-    let read1_fq = dedup_gdna_fqs.first().cloned().unwrap_or_default();
-    let read2_fq = dedup_gdna_fqs.get(1).cloned().unwrap_or_default();
-    let read_str = gdna_str
-        .iter()
-        .enumerate()
-        .map(|(i, ele)| format!("r{}:{}", i + 1, ele))
-        .collect::<Vec<_>>()
-        .join(",");
-    let bc_str_join = bc_str.join(",");
-    format!(
-        "-1 {} -2 {} --barcode {} --read-format {},{}",
-        read1_fq, read2_fq, barcode_fq, bc_str_join, read_str
-    )
-}
-fn compute_relative(rcs: &[RegionCoordinate]) -> Vec<RegionCoordinateDifference> {
-    let mut d: Vec<RegionCoordinateDifference> = Vec::new();
-    for obj in rcs {
-        for fixed in rcs {
-            if let Some(diff) = obj.difference(fixed) {
-                d.push(RegionCoordinateDifference::new(
-                    obj.clone(),
-                    fixed.clone(),
-                    diff,
+                gdna_fqs.insert(&coord.query_id);
+                gdna_str.push(format!(
+                    "r{}:{}:{}",
+                    gdna_str.len() + 1,
+                    cut.start,
+                    cut.stop - 1
                 ));
             }
         }
     }
-    d
+    if bc_fqs.len() > 1 {
+        return Err(FormatError::Unsupported(
+            "chromap only supports barcodes from one fastq".into(),
+        ));
+    }
+    if gdna_fqs.len() > 2 {
+        return Err(FormatError::Unsupported(
+            "chromap only supports genomic dna from two fastqs".into(),
+        ));
+    }
+    if bc_fqs.is_empty() || gdna_fqs.len() < 2 {
+        return Err(FormatError::Missing(
+            "chromap requires one barcode and two genomic fastqs",
+        ));
+    }
+    Ok(format!(
+        "-1 {} -2 {} --barcode {} --read-format {},{}",
+        gdna_fqs[0],
+        gdna_fqs[1],
+        bc_fqs[0],
+        bc_str.join(","),
+        gdna_str.join(",")
+    ))
 }
-fn filter_differences(
-    d: Vec<RegionCoordinateDifference>,
-    filter_region_type: &str,
-) -> Vec<RegionCoordinateDifference> {
-    let mut f: Vec<RegionCoordinateDifference> = Vec::new();
-    for rcd in d.into_iter() {
-        if !rcd.obj.region.region_type.matches(filter_region_type)
-            && rcd.fixed.region.region_type.matches(filter_region_type)
-        {
-            f.push(rcd);
+
+// Python needs the original two objects, not copies of the region trees.
+pub(crate) fn compute_relative(
+    cuts: &[RegionCoordinate],
+) -> Result<Vec<(usize, usize, RegionCoordinate)>, FormatError> {
+    let mut pairs = Vec::new();
+    for (i, obj) in cuts.iter().enumerate() {
+        for (j, fixed) in cuts.iter().enumerate() {
+            pairs.push((i, j, obj.difference(fixed).ok_or(FormatError::Overlap)?));
         }
     }
-    f
+    Ok(pairs)
 }
-fn format_relative(indices: &[Coordinate]) -> String {
-    let mut x = String::new();
+
+pub(crate) fn matches_difference(
+    obj: &RegionTypeValue,
+    fixed: &RegionTypeValue,
+    filter: &str,
+) -> bool {
+    !obj.matches(filter) && fixed.matches(filter)
+}
+
+fn linker_differences(
+    cuts: &[RegionCoordinate],
+) -> Result<Vec<RegionCoordinateDifference>, FormatError> {
+    Ok(compute_relative(cuts)?
+        .into_iter()
+        .filter(|(i, j, _)| {
+            matches_difference(
+                &cuts[*i].region.region_type,
+                &cuts[*j].region.region_type,
+                "linker",
+            )
+        })
+        .map(|(i, j, diff)| RegionCoordinateDifference::new(cuts[i].clone(), cuts[j].clone(), diff))
+        .collect())
+}
+
+fn format_relative(indices: &[Coordinate]) -> Result<String, FormatError> {
+    let mut output = String::new();
     for coord in indices {
-        let diffs = compute_relative(&coord.rcv);
-        let mut filtered = filter_differences(diffs, "linker");
-        filtered.sort_by_key(|diff| diff.obj.region.region_type.tool_label());
+        let mut filtered = linker_differences(&coord.rcv)?;
+        filtered.sort_by_cached_key(|diff| diff.obj.region.region_type.tool_label());
         for diff in filtered {
-            x.push_str(&format!(
+            output.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\n",
                 diff.obj.region.region_id,
                 diff.fixed.region.region_id,
@@ -634,289 +722,119 @@ fn format_relative(indices: &[Coordinate]) -> String {
             ));
         }
     }
-    x
-}
-// Splitcode formatting: port essential behavior (forward/complement/reverse/rc groups)
-#[derive(Clone)]
-struct SplitRow {
-    region_type: String,
-    fmt: String,
+    Ok(output)
 }
 
-fn format_splitcode(indices: &[Coordinate]) -> String {
-    use std::collections::HashMap;
-
-    fn compute_relative(rcs: &[RegionCoordinate]) -> Vec<RegionCoordinateDifference> {
-        let mut d: Vec<RegionCoordinateDifference> = Vec::new();
-        for obj in rcs {
-            for fixed in rcs {
-                if let Some(diff) = obj.difference(fixed) {
-                    d.push(RegionCoordinateDifference::new(
-                        obj.clone(),
-                        fixed.clone(),
-                        diff,
-                    ));
-                }
-            }
-        }
-        d
+fn suffix(rev: bool, complement: bool) -> &'static str {
+    match (rev, complement) {
+        (false, false) => "f",
+        (false, true) => "c",
+        (true, false) => "r",
+        (true, true) => "rc",
     }
+}
 
-    fn filter_differences(
-        d: Vec<RegionCoordinateDifference>,
-        filter_region_type: &str,
-    ) -> Vec<RegionCoordinateDifference> {
-        let mut f: Vec<RegionCoordinateDifference> = Vec::new();
-        for rcd in d.into_iter() {
-            if !rcd.obj.region.region_type.matches(filter_region_type)
-                && rcd.fixed.region.region_type.matches(filter_region_type)
-            {
-                f.push(rcd);
-            }
+pub(crate) fn format_splitcode_row(
+    obj: &Region,
+    diffs: &[RegionCoordinateDifference],
+    idx: i64,
+    rev: bool,
+    complement: bool,
+) -> (String, String) {
+    let label = obj.region_type.tool_label();
+    let suffix = suffix(rev, complement);
+    let prefix = if complement { "~" } else { "" };
+    let mut row = if label == "cdna" {
+        let tag = format!("<{prefix}{suffix}_{}>", obj.region_id);
+        match idx {
+            0 => format!("0:0{tag}"),
+            -1 => format!("{tag}0:-1"),
+            _ => tag,
         }
-        f
-    }
+    } else {
+        format!("<{prefix}{suffix}_{label}[{}]>", obj.min_len)
+    };
 
-    fn groupby_region_id(
-        rgns: &[RegionCoordinateDifference],
-    ) -> HashMap<String, (RegionCoordinate, Vec<RegionCoordinateDifference>)> {
-        let mut d: HashMap<String, (RegionCoordinate, Vec<RegionCoordinateDifference>)> =
-            HashMap::new();
-        for rgn in rgns {
-            let key = rgn.obj.region.region_id.clone();
-            d.entry(key)
-                .and_modify(|(_, v)| v.push(rgn.clone()))
-                .or_insert((rgn.obj.clone(), vec![rgn.clone()]));
-        }
-        d
-    }
-
-    fn filter_groupby_region_type(
-        g: &mut HashMap<String, (RegionCoordinate, Vec<RegionCoordinateDifference>)>,
-    ) {
-        let keys: Vec<String> = g.keys().cloned().collect();
-        for k in keys {
-            let (obj, _) = g.get(&k).unwrap();
-            let t = obj.region.region_type.tool_label();
-            if t != "umi" && t != "barcode" && t != "cdna" {
-                g.remove(&k);
-            }
-        }
-    }
-
-    fn format_splitcode_row(
-        obj: &RegionCoordinate,
-        rgncdiffs: &[RegionCoordinateDifference],
-        idx: i32,
-        rev: bool,
-        complement: bool,
-    ) -> SplitRow {
-        let mut e = String::new();
-        let obj_label = obj.region.region_type.tool_label();
-        if obj_label == "cdna" {
-            if rev && !complement {
-                e.push_str(&format!("<r_{}>", obj.region.region_id));
-            } else if rev && complement {
-                e.push_str(&format!("<~rc_{}>", obj.region.region_id));
-            } else if !rev && complement {
-                e.push_str(&format!("<~c_{}>", obj.region.region_id));
-            } else {
-                e.push_str(&format!("<f_{}>", obj.region.region_id));
-            }
-            if idx == 0 {
-                e = format!("0:0{}", e);
-            } else if idx == -1 {
-                e = format!("{}0:-1", e);
-            }
+    // Use the first closest linker on each side. Reversing swaps the sides.
+    for side in ["+", "-"] {
+        let Some(nearest) = diffs
+            .iter()
+            .filter(|d| d.loc == side && d.fixed.region.region_type.is_linker())
+            .min_by_key(|d| d.rgncdiff.region.min_len)
+        else {
+            continue;
+        };
+        let gap = nearest.rgncdiff.region.min_len;
+        let distance = if gap == 0 {
+            String::new()
         } else {
-            let tag = if rev && !complement {
-                "r"
-            } else if rev && complement {
-                "rc"
-            } else if !rev && complement {
-                "c"
-            } else {
-                "f"
-            };
-            e.push_str(&format!("<{}_{}[{}]>", tag, obj_label, obj.region.min_len));
-        }
-
-        let mut p1 = false;
-        let mut m1 = false;
-        let mut srtdiffs = rgncdiffs.to_vec();
-        srtdiffs.sort_by_key(|x| x.rgncdiff.region.min_len);
-        for diffs in srtdiffs.iter() {
-            let fixed = &diffs.fixed.region;
-            let loc = &diffs.loc;
-            let diff = &diffs.rgncdiff;
-            if fixed.region_type.is_linker() {
-                let minl = diff.region.min_len;
-                let minl_str = if minl == 0 {
-                    String::new()
-                } else {
-                    format!("{}", minl)
-                };
-                if loc == "+" && !p1 {
-                    if rev && !complement {
-                        e = format!("{}{}{{{}r}}", e, minl_str, fixed.region_id);
-                    } else if rev && complement {
-                        e = format!("{}{}{{{}rc}}", e, minl_str, fixed.region_id);
-                    } else if !rev && complement {
-                        e = format!("{{{}c}}{}{}", fixed.region_id, minl_str, e);
-                    } else {
-                        e = format!("{{{}f}}{}{}", fixed.region_id, minl_str, e);
-                    }
-                    p1 = true;
-                } else if loc == "-" && !m1 {
-                    if rev && !complement {
-                        e = format!("{{{}r}}{}{}", fixed.region_id, minl_str, e);
-                    } else if rev && complement {
-                        e = format!("{{{}rc}}{}{}", fixed.region_id, minl_str, e);
-                    } else if !rev && complement {
-                        e = format!("{}{}{{{}c}}", e, minl_str, fixed.region_id);
-                    } else {
-                        e = format!("{}{}{{{}f}}", e, minl_str, fixed.region_id);
-                    }
-                    m1 = true;
-                }
-            }
-        }
-        SplitRow {
-            region_type: obj_label,
-            fmt: e,
+            gap.to_string()
+        };
+        let anchor = format!("{{{}{suffix}}}", nearest.fixed.region.region_id);
+        if (side == "+") != rev {
+            row = format!("{anchor}{distance}{row}");
+        } else {
+            row = format!("{row}{distance}{anchor}");
         }
     }
-
-    let mut x = String::new();
-    let mut e = String::new();
-    for coord in indices {
-        let d = compute_relative(&coord.rcv);
-        let f = filter_differences(d, "linker");
-        let mut g = groupby_region_id(&f);
-        filter_groupby_region_type(&mut g);
-        let gv: Vec<(RegionCoordinate, Vec<RegionCoordinateDifference>)> =
-            g.into_values().collect();
-
-        let mut frows: Vec<SplitRow> = Vec::new();
-        let mut rrows: Vec<SplitRow> = Vec::new();
-        let mut crows: Vec<SplitRow> = Vec::new();
-        let mut rcrows: Vec<SplitRow> = Vec::new();
-
-        for (i, (gb_obj, gb_rgncdiffs)) in gv.iter().enumerate() {
-            let last = i + 1 == gv.len();
-            let idx_val: i32 = if last { -1 } else { i as i32 };
-            frows.push(format_splitcode_row(
-                gb_obj,
-                gb_rgncdiffs,
-                idx_val,
-                false,
-                false,
-            ));
-            rrows.push(format_splitcode_row(
-                gb_obj,
-                gb_rgncdiffs,
-                idx_val,
-                true,
-                false,
-            ));
-            crows.push(format_splitcode_row(
-                gb_obj,
-                gb_rgncdiffs,
-                idx_val,
-                false,
-                true,
-            ));
-            rcrows.push(format_splitcode_row(
-                gb_obj,
-                gb_rgncdiffs,
-                idx_val,
-                true,
-                true,
-            ));
-        }
-
-        let mut g_frows: HashMap<String, Vec<String>> = HashMap::new();
-        let mut g_crows: HashMap<String, Vec<String>> = HashMap::new();
-        let mut g_rrows: HashMap<String, Vec<String>> = HashMap::new();
-        let mut g_rcrows: HashMap<String, Vec<String>> = HashMap::new();
-        for r in frows {
-            g_frows.entry(r.region_type).or_default().push(r.fmt);
-        }
-        for r in crows {
-            g_crows.entry(r.region_type).or_default().push(r.fmt);
-        }
-        for r in rrows {
-            g_rrows.entry(r.region_type).or_default().push(r.fmt);
-        }
-        for r in rcrows {
-            g_rcrows.entry(r.region_type).or_default().push(r.fmt);
-        }
-
-        for (_gr, v) in g_frows {
-            e.push_str(&format!("@extract {}\n", v.join(",")));
-        }
-        for (_gr, v) in g_crows {
-            e.push_str(&format!("@extract {}\n", v.join(",")));
-        }
-        for (_gr, v) in g_rrows {
-            e.push_str(&format!("@extract {}\n", v.join(",")));
-        }
-        for (_gr, v) in g_rcrows {
-            e.push_str(&format!("@extract {}\n", v.join(",")));
-        }
-    }
-    x.push_str(&e);
-
-    for coord in indices {
-        x.push_str("groups\tids\ttags\tdistances\tlocations\n");
-        let mut idx = 1;
-        for cut in &coord.rcv {
-            if cut.region.region_type.is_linker() {
-                x.push_str(&format!(
-                    "group{}\t{}f\t{}\t3:3:3\t0:0:0\n",
-                    idx, cut.region.name, cut.region.sequence
-                ));
-                let comp = utils::complement_seq(&cut.region.sequence);
-                x.push_str(&format!(
-                    "group{}\t{}c\t{}\t3:3:3\t0:0:0\n",
-                    idx, cut.region.name, comp
-                ));
-                x.push_str(&format!(
-                    "group{}\t{}r\t{}\t3:3:3\t0:0:0\n",
-                    idx,
-                    cut.region.name,
-                    cut.region.sequence.chars().rev().collect::<String>()
-                ));
-                x.push_str(&format!(
-                    "group{}\t{}rc\t{}\t3:3:3\t0:0:0\n",
-                    idx,
-                    cut.region.name,
-                    comp.chars().rev().collect::<String>()
-                ));
-                idx += 1;
-            }
-        }
-    }
-    x
+    (label, row)
 }
-fn list_files_by_file_id(
-    spec: &Assay,
-    modality: &str,
-    file_ids: &[String],
-) -> HashMap<String, Vec<File>> {
-    let mut files: HashMap<String, Vec<File>> = HashMap::new();
-    let ids: HashSet<String> = file_ids.iter().cloned().collect();
-    for read in spec.get_seqspec(modality) {
-        if !read.files.is_empty() {
-            for file in read.files {
-                // parity with Python: membership against provided ids uses filename there
-                if ids.contains(&file.filename) {
-                    files.entry(read.read_id.clone()).or_default().push(file);
+
+fn format_splitcode(indices: &[Coordinate]) -> Result<String, FormatError> {
+    let mut output = String::new();
+    for coord in indices {
+        // Both grouping steps preserve the order of first occurrence.
+        let mut groups: IndexMap<String, Vec<RegionCoordinateDifference>> = IndexMap::new();
+        for diff in linker_differences(&coord.rcv)? {
+            groups
+                .entry(diff.obj.region.region_id.clone())
+                .or_default()
+                .push(diff);
+        }
+        groups.retain(|_, diffs| {
+            matches!(
+                diffs[0].obj.region.region_type.tool_label().as_str(),
+                "umi" | "barcode" | "cdna"
+            )
+        });
+        for rev in [false, true] {
+            for complement in [false, true] {
+                let mut rows: IndexMap<String, Vec<String>> = IndexMap::new();
+                for i in 0..groups.len() {
+                    let diffs = &groups[if rev { groups.len() - 1 - i } else { i }];
+                    let idx = if i + 1 == groups.len() { -1 } else { i as i64 };
+                    let (label, row) =
+                        format_splitcode_row(&diffs[0].obj.region, diffs, idx, rev, complement);
+                    rows.entry(label).or_default().push(row);
+                }
+                for rows in rows.values() {
+                    output.push_str(&format!("@extract {}\n", rows.join(",")));
                 }
             }
         }
     }
-    files
+
+    for coord in indices {
+        output.push_str("groups\tids\ttags\tdistances\tlocations\n");
+        let linkers = coord
+            .rcv
+            .iter()
+            .filter(|cut| cut.region.region_type.is_linker());
+        for (i, cut) in linkers.enumerate() {
+            let seq = &cut.region.sequence;
+            let comp = utils::complement_seq(seq);
+            let rev: String = seq.chars().rev().collect();
+            let rc: String = comp.chars().rev().collect();
+            for (suffix, tag) in [("f", seq), ("c", &comp), ("r", &rev), ("rc", &rc)] {
+                output.push_str(&format!(
+                    "group{}\t{}{suffix}\t{tag}\t3:3:3\t0:0:0\n",
+                    i + 1,
+                    cut.region.name
+                ));
+            }
+        }
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -932,7 +850,7 @@ mod tests {
     fn test_index_by_reads() {
         let spec = dogma_spec();
         let modality = "rna".to_string();
-        let indices = get_index_by_reads(&spec, &modality);
+        let indices = get_index_by_reads(&spec, &modality).unwrap();
         assert_eq!(indices.len(), 2); // RNA has 2 reads: rna_R1, rna_R2
         assert_eq!(indices[0].query_id, "rna_R1");
         assert_eq!(indices[1].query_id, "rna_R2");
@@ -948,7 +866,7 @@ mod tests {
         let rna_reads = spec.get_seqspec("rna");
         assert!(!rna_reads.is_empty());
         let read_ids: Vec<String> = vec![rna_reads[0].read_id.clone()];
-        let indices = get_index_by_read_ids(&spec, &modality, &read_ids);
+        let indices = get_index_by_read_ids(&spec, &modality, &read_ids).unwrap();
         assert_eq!(indices.len(), 1);
         assert!(!indices[0].rcv.is_empty());
     }
@@ -957,7 +875,7 @@ mod tests {
     fn test_index_by_regions() {
         let spec = dogma_spec();
         let modality = "rna".to_string();
-        let indices = get_index_by_regions(&spec, &modality);
+        let indices = get_index_by_regions(&spec, &modality).unwrap();
         assert_eq!(indices.len(), 1);
         assert_eq!(indices[0].query_id, "rna");
         assert_eq!(indices[0].query_type, "Region");
@@ -1000,7 +918,7 @@ mod tests {
 
     fn rna_indices() -> Vec<Coordinate> {
         let spec = dogma_spec();
-        get_index_by_reads(&spec, "rna")
+        get_index_by_reads(&spec, "rna").unwrap()
     }
 
     #[test]
@@ -1052,7 +970,8 @@ mod tests {
                 "atac_R2".to_string(),
                 "atac_R3".to_string(),
             ],
-        );
+        )
+        .unwrap();
         let atac_result = format_index(&atac_indices, "fgbio", &None);
         assert_eq!(atac_result, "53T 8S16C 53T");
     }
@@ -1060,7 +979,7 @@ mod tests {
     #[test]
     fn test_format_fgbio_index7_fixture() {
         let spec = load_spec(&PathBuf::from("tests/fixtures/fgbio_index7/spec.yaml"));
-        let indices = get_index_by_read_ids(&spec, "rna", &["I1".to_string()]);
+        let indices = get_index_by_read_ids(&spec, "rna", &["I1".to_string()]).unwrap();
         let result = format_index(&indices, "fgbio", &None);
         assert_eq!(result, "4B");
     }
@@ -1069,7 +988,7 @@ mod tests {
     fn test_index_by_files() {
         let spec = dogma_spec();
         let modality = "rna".to_string();
-        let indices = get_index_by_files(&spec, &modality);
+        let indices = get_index_by_files(&spec, &modality).unwrap();
         assert!(!indices.is_empty());
         for coord in &indices {
             assert_eq!(coord.query_type, "File");
@@ -1082,7 +1001,7 @@ mod tests {
         let modality = "rna".to_string();
         let lib = spec.get_libspec("rna").unwrap();
         let region_id = lib.region_id.clone();
-        let indices = get_index_by_region_ids(&spec, &modality, &[region_id]);
+        let indices = get_index_by_region_ids(&spec, &modality, &[region_id]).unwrap();
         assert_eq!(indices.len(), 1);
         assert_eq!(indices[0].query_type, "Region");
     }
@@ -1092,7 +1011,7 @@ mod tests {
         let spec = dogma_spec();
         for modality in ["rna", "atac", "protein", "tag"] {
             let m = modality.to_string();
-            let indices = get_index_by_reads(&spec, &m);
+            let indices = get_index_by_reads(&spec, &m).unwrap();
             assert!(
                 !indices.is_empty(),
                 "modality {} should have indices",
@@ -1105,7 +1024,7 @@ mod tests {
     fn test_filter_index_no_overlap() {
         let spec = dogma_spec();
         let modality = "rna".to_string();
-        let indices = get_index_by_reads(&spec, &modality);
+        let indices = get_index_by_reads(&spec, &modality).unwrap();
         let orig_count: usize = indices.iter().map(|i| i.rcv.len()).sum();
         let filtered = filter_index_no_overlap(indices);
         // Non-overlapping DOGMA RNA reads should be unchanged.
@@ -1119,7 +1038,7 @@ mod tests {
             "tests/fixtures/check_overlap_warning/spec.yaml",
         ));
         let modality = "rna".to_string();
-        let indices = get_index_by_reads(&spec, &modality);
+        let indices = get_index_by_reads(&spec, &modality).unwrap();
         let filtered = filter_index_no_overlap(indices);
 
         assert_eq!(filtered.len(), 2);
@@ -1167,7 +1086,8 @@ mod tests {
         let modality = "rna".to_string();
         let lib = spec.get_libspec("rna").unwrap();
         let indices =
-            get_index_by_region_ids(&spec, &modality, std::slice::from_ref(&lib.region_id));
+            get_index_by_region_ids(&spec, &modality, std::slice::from_ref(&lib.region_id))
+                .unwrap();
         let _ = format_index(&indices, "fgbio", &None);
     }
 }

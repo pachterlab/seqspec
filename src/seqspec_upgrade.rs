@@ -1,7 +1,6 @@
 use crate::auth::RemoteAccess;
 use crate::models::assay::Assay;
 use crate::models::file::File;
-use crate::models::onlist::Onlist;
 use crate::models::region::Region;
 use crate::models::region_type::RegionTypeValue;
 use crate::utils;
@@ -10,7 +9,22 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
-const CURRENT_SEQSPEC_VERSION: &str = "0.5.0";
+pub(crate) const CURRENT_SEQSPEC_VERSION: &str = "0.5.0";
+
+pub(crate) enum UpgradeStep {
+    AddFiles,
+    BumpVersion,
+    Current,
+}
+
+pub(crate) fn upgrade_step(version: &str) -> Result<UpgradeStep, String> {
+    match version {
+        "0.0.0" | "0.1.0" | "0.1.1" | "0.2.0" => Ok(UpgradeStep::AddFiles),
+        "0.3.0" => Ok(UpgradeStep::BumpVersion),
+        "0.4.0" | CURRENT_SEQSPEC_VERSION => Ok(UpgradeStep::Current),
+        _ => Err(format!("Unsupported version: {version}. Must be one of ['0.0.0', '0.1.0', '0.1.1', '0.2.0', '0.3.0', '0.4.0', '0.5.0']")),
+    }
+}
 
 #[derive(Debug, Args)]
 pub struct UpgradeArgs {
@@ -38,7 +52,10 @@ pub fn run_upgrade(args: &UpgradeArgs) {
         .seqspec_version
         .clone()
         .unwrap_or_else(|| "0.0.0".to_string());
-    let upgraded = seqspec_upgrade(spec, &version);
+    let upgraded = try_seqspec_upgrade(spec, &version).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
 
     let bytes = upgraded.to_bytes().unwrap();
     if let Some(out) = &args.output {
@@ -63,17 +80,16 @@ fn validate_upgrade_args(args: &UpgradeArgs, remote_access: &RemoteAccess) {
 }
 
 pub fn seqspec_upgrade(spec: Assay, version: &str) -> Assay {
-    let upgraded = match version {
-        "0.0.0" => upgrade_0_2_0_to_0_4_0(spec),
-        "0.1.0" => upgrade_0_2_0_to_0_4_0(spec),
-        "0.1.1" => upgrade_0_2_0_to_0_4_0(spec),
-        "0.2.0" => upgrade_0_2_0_to_0_4_0(spec),
-        "0.3.0" => upgrade_0_3_0_to_0_4_0(spec),
-        "0.4.0" => upgrade_0_4_0_to_0_4_0(spec),
-        "0.5.0" => upgrade_0_5_0_to_0_5_0(spec),
-        _ => panic!("Unsupported version: {}", version),
+    try_seqspec_upgrade(spec, version).unwrap_or_else(|err| panic!("{err}"))
+}
+
+pub fn try_seqspec_upgrade(spec: Assay, version: &str) -> Result<Assay, String> {
+    let upgraded = match upgrade_step(version)? {
+        UpgradeStep::AddFiles => upgrade_0_2_0_to_0_4_0(spec),
+        UpgradeStep::BumpVersion => upgrade_0_3_0_to_0_4_0(spec),
+        UpgradeStep::Current => spec,
     };
-    upgrade_region_types_to_0_5_0(upgraded)
+    Ok(upgrade_region_types_to_0_5_0(upgraded))
 }
 
 fn upgrade_region_types_to_0_5_0(spec: Assay) -> Assay {
@@ -93,18 +109,10 @@ fn upgrade_region_types_to_0_5_0(spec: Assay) -> Assay {
     spec
 }
 
-fn upgrade_0_5_0_to_0_5_0(spec: Assay) -> Assay {
-    spec
-}
-
 fn upgrade_0_3_0_to_0_4_0(spec: Assay) -> Assay {
     // 0.3.0 and 0.4.0 are identical
     let mut spec = spec;
     spec.seqspec_version = Some("0.4.0".to_string());
-    spec
-}
-
-fn upgrade_0_4_0_to_0_4_0(spec: Assay) -> Assay {
     spec
 }
 
@@ -125,51 +133,18 @@ fn upgrade_0_2_0_to_0_4_0(spec: Assay) -> Assay {
         }
     }
 
-    // ensure onlist regions have fully-populated Onlist
-    for top in &mut spec.library_spec {
-        let leaves = top.get_leaves();
-        for lf in leaves {
-            if let Some(ol) = &lf.onlist {
-                let filename = ol.filename.clone();
-                let md5 = ol.md5.clone();
-                let new_ol = Onlist {
-                    file_id: filename.clone(),
-                    filename,
-                    filetype: "".to_string(),
-                    filesize: 0,
-                    url: "".to_string(),
-                    urltype: "".to_string(),
-                    md5,
-                };
-                // update the region by id with new onlist fields
-                top.update_region_by_id(
-                    lf.region_id.clone(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                );
-                // We cannot directly set onlist via update_region_by_id, so re-find and set
-                // Traverse mutably to set onlist on matching leaf
-                fn set_onlist_mut(
-                    r: &mut crate::models::region::Region,
-                    id: &str,
-                    new_ol: &Onlist,
-                ) {
-                    if r.region_id == id {
-                        r.onlist = Some(new_ol.clone());
-                        return;
-                    }
-                    for c in &mut r.regions {
-                        set_onlist_mut(c, id, new_ol);
-                    }
-                }
-                set_onlist_mut(top, &lf.region_id, &new_ol);
+    fn fill_missing_onlist_id(region: &mut Region) {
+        if let Some(onlist) = &mut region.onlist {
+            if onlist.file_id.is_empty() {
+                onlist.file_id.clone_from(&onlist.filename);
             }
         }
+        for child in &mut region.regions {
+            fill_missing_onlist_id(child);
+        }
+    }
+    for region in &mut spec.library_spec {
+        fill_missing_onlist_id(region);
     }
     spec.seqspec_version = Some("0.4.0".to_string());
     spec
@@ -183,6 +158,12 @@ mod tests {
 
     fn dogma_spec() -> Assay {
         load_spec(&PathBuf::from("tests/fixtures/spec.yaml"))
+    }
+
+    #[test]
+    fn unsupported_version_is_reported_before_editing() {
+        let err = try_seqspec_upgrade(dogma_spec(), "future").unwrap_err();
+        assert!(err.starts_with("Unsupported version: future."));
     }
 
     #[test]

@@ -7,10 +7,10 @@ import os
 from argparse import ArgumentParser, Namespace, RawTextHelpFormatter
 from pathlib import Path
 
+from seqspec import _native
 from seqspec.Assay import Assay
 from seqspec.File import File
-from seqspec.Region import Onlist
-from seqspec.region_type import upgrade_region_type
+from seqspec.region_type import upgrade_region_type as upgrade_region_type
 from seqspec.utils import is_remote_source, load_spec
 
 CURRENT_SEQSPEC_VERSION = "0.5.0"
@@ -77,102 +77,62 @@ def run_upgrade(parser: ArgumentParser, args: Namespace) -> None:
 
 def seqspec_upgrade(spec: Assay, version: str) -> Assay:
     """Upgrade spec to current version."""
-    UPGRADE = {
-        "0.0.0": upgrade_0_0_0_to_0_4_0,
-        "0.1.0": upgrade_0_1_0_to_0_4_0,
-        "0.1.1": upgrade_0_1_1_to_0_4_0,
-        "0.2.0": upgrade_0_2_0_to_0_4_0,
-        "0.3.0": upgrade_0_3_0_to_0_4_0,
-        "0.4.0": upgrade_0_4_0_to_0_4_0,
-        "0.5.0": upgrade_0_5_0_to_0_5_0,
-    }
-
-    if version not in UPGRADE:
-        raise ValueError(
-            f"Unsupported version: {version}. Must be one of {list(UPGRADE.keys())}"
-        )
-
-    upgraded = UPGRADE[version](spec)
-    return upgrade_region_types_to_0_5_0(upgraded)
+    return _native.require("upgrade", "upgrade_assay").upgrade_assay(
+        spec, version, File, True
+    )
 
 
 def upgrade_region_types_to_0_5_0(spec: Assay) -> Assay:
     """Convert region_type values to ontology term lists."""
-
-    def visit(region):
-        region.region_type = upgrade_region_type(region.region_type)
-        for child in region.regions:
-            visit(child)
-
-    for region in spec.library_spec:
-        visit(region)
-    spec.seqspec_version = CURRENT_SEQSPEC_VERSION
-    return spec
+    return _native.require("upgrade", "upgrade_assay").upgrade_assay(
+        spec, "0.5.0", File, True
+    )
 
 
 def upgrade_0_5_0_to_0_5_0(spec: Assay) -> Assay:
     """Normalize current version specs."""
-    return spec
+    return _native.require("upgrade", "upgrade_assay").upgrade_assay(
+        spec, "0.5.0", File, False
+    )
 
 
 def upgrade_0_4_0_to_0_4_0(spec: Assay) -> Assay:
     """No upgrade needed for current version."""
-    return spec
+    return _native.require("upgrade", "upgrade_assay").upgrade_assay(
+        spec, "0.4.0", File, False
+    )
 
 
 def upgrade_0_3_0_to_0_4_0(spec: Assay) -> Assay:
     """Upgrade spec from version 0.3.0 to 0.4.0."""
-    spec.seqspec_version = "0.4.0"
-    return spec
+    return _native.require("upgrade", "upgrade_assay").upgrade_assay(
+        spec, "0.3.0", File, False
+    )
 
 
 def upgrade_0_2_0_to_0_4_0(spec: Assay) -> Assay:
     """Upgrade spec from version 0.2.0 to 0.4.0."""
-    # Set files to empty for specs < v0.3.0
-    for r in spec.sequence_spec:
-        r.set_files(
-            [
-                File(
-                    file_id=r.read_id,
-                    filename=r.read_id,
-                    filetype="",
-                    filesize=0,
-                    url="",
-                    urltype="",
-                    md5="",
-                )
-            ]
-        )
-
-    # Update onlist regions with missing properties
-    for r in spec.library_spec:
-        for lf in r.get_leaves():
-            if lf.onlist is not None:
-                filename = lf.onlist.filename
-                md5 = lf.onlist.md5
-                lf.onlist = Onlist(
-                    file_id=filename,
-                    filename=filename,
-                    filetype="",
-                    filesize=0,
-                    url="",
-                    urltype="",
-                    md5=md5,
-                )
-    spec.seqspec_version = "0.3.0"
-    return upgrade_0_3_0_to_0_4_0(spec)
+    return _native.require("upgrade", "upgrade_assay").upgrade_assay(
+        spec, "0.2.0", File, False
+    )
 
 
 def upgrade_0_1_1_to_0_4_0(spec: Assay) -> Assay:
     """Upgrade spec from version 0.1.1 to 0.4.0."""
-    return upgrade_0_2_0_to_0_4_0(spec)
+    return _native.require("upgrade", "upgrade_assay").upgrade_assay(
+        spec, "0.1.1", File, False
+    )
 
 
 def upgrade_0_1_0_to_0_4_0(spec: Assay) -> Assay:
     """Upgrade spec from version 0.1.0 to 0.4.0."""
-    return upgrade_0_2_0_to_0_4_0(spec)
+    return _native.require("upgrade", "upgrade_assay").upgrade_assay(
+        spec, "0.1.0", File, False
+    )
 
 
 def upgrade_0_0_0_to_0_4_0(spec: Assay) -> Assay:
     """Upgrade spec from version 0.0.0 to 0.4.0."""
-    return upgrade_0_2_0_to_0_4_0(spec)
+    return _native.require("upgrade", "upgrade_assay").upgrade_assay(
+        spec, "0.0.0", File, False
+    )

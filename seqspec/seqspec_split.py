@@ -7,6 +7,7 @@ from argparse import ArgumentParser, Namespace, RawTextHelpFormatter
 from pathlib import Path
 from typing import List
 
+from seqspec import _native
 from seqspec.Assay import Assay
 from seqspec.utils import load_spec, write_pydantic_to_file_or_stdout
 
@@ -60,11 +61,10 @@ def run_split(parser: ArgumentParser, args: Namespace) -> None:
         modality = spec_m.list_modalities()[0]
         output_path = args.output / f"{prefix}{modality}.yaml"
         write_pydantic_to_file_or_stdout(spec_m, output_path)
-        # spec_m.to_YAML(output_path)
 
 
 def seqspec_split(spec: Assay) -> List[Assay]:
-    """Split spec into one file per modality.
+    """Return one independent assay per modality in declaration order.
 
     Args:
         spec: The Assay object to split
@@ -72,29 +72,5 @@ def seqspec_split(spec: Assay) -> List[Assay]:
     Returns:
         List of Assay objects, each containing a single modality
     """
-    specs = []
-    modalities = spec.list_modalities()
-
-    # Make a new spec per modality
-    for modality in modalities:
-        info = {
-            "assay_id": spec.assay_id,
-            "name": spec.name,
-            "doi": spec.doi,
-            "date": spec.date,
-            "description": spec.description,
-            "modalities": [modality],
-            "lib_struct": spec.lib_struct,
-            "library_kit": spec.library_kit,
-            "library_protocol": spec.library_protocol,
-            "sequence_kit": spec.sequence_kit,
-            "sequence_protocol": spec.sequence_protocol,
-            "sequence_spec": spec.get_seqspec(modality),
-            "library_spec": [spec.get_libspec(modality)],
-            "seqspec_version": spec.seqspec_version,
-        }
-        spec_m = Assay(**info)
-        spec_m.update_spec()
-        specs.append(spec_m)
-
-    return specs
+    core = _native.require("split", "split_assay")
+    return core.split_assay(spec, Assay)

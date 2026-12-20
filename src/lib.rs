@@ -24,5 +24,5 @@ pub mod seqspec_upgrade;
 pub mod seqspec_version;
 pub mod utils;
 
-// #[cfg(feature = "python-binding")]
-// mod py_module;  // lives in src/py_module.rs
+#[cfg(feature = "python-binding")]
+mod py_module;

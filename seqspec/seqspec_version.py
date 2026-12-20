@@ -11,7 +11,7 @@ from typing import Dict
 from seqspec.Assay import Assay
 from seqspec.utils import is_remote_source, load_spec
 
-from . import __version__
+from . import __version__, _native
 
 
 def setup_version_args(parser) -> ArgumentParser:
@@ -76,9 +76,7 @@ def run_version(parser: ArgumentParser, args: Namespace) -> None:
 
 def seqspec_version(spec: Assay) -> Dict:
     """Get version information for spec and tool."""
-    version = spec.seqspec_version
-    tool_version = __version__
-    return {"file_version": version, "tool_version": tool_version}
+    return _native.require("version", "version").version(spec, __version__)
 
 
 def format_version(vinfo: Dict) -> str:
@@ -90,4 +88,4 @@ def format_version(vinfo: Dict) -> str:
     Returns:
         Formatted string with version information
     """
-    return f"seqspec version: {vinfo['tool_version']}\nseqspec file version: {vinfo['file_version']}"
+    return _native.require("version", "format_version").format_version(vinfo)

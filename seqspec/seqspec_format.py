@@ -82,7 +82,7 @@ def run_format(parser: ArgumentParser, args: Namespace) -> None:
 
 
 def seqspec_format(spec: Assay) -> Assay:
-    """Format a seqspec specification by updating its fields.
+    """Update the assay in place and return the same object.
 
     Args:
         spec: The seqspec specification to format.
