@@ -15,6 +15,8 @@ from seqspec.Region import (
 from seqspec.region_type import region_type_matches  # noqa: F401 - legacy re-export
 from seqspec.seqspec_find import find_by_region_id, find_by_region_type  # noqa: F401
 from seqspec.utils import (
+    _local_entries,
+    _remote_entries,
     load_spec,
     local_onlist_locator,  # noqa: F401 - legacy re-export
     map_read_id_to_regions,  # noqa: F401 - legacy re-export
@@ -117,8 +119,8 @@ def run_onlist(parser: ArgumentParser, args: Namespace) -> None:
     base_path = args.yaml.parent.absolute()
     spec = load_spec(args.yaml)
 
-    # Get onlists based on selector
-    onlists = get_onlists(spec, args.modality, args.selector, args.id)
+    regions = _onlist_regions(spec, args.modality, args.selector, args.id)
+    onlists = [region.onlist for region in regions]
 
     if not onlists:
         print("No onlists found")
@@ -128,21 +130,19 @@ def run_onlist(parser: ArgumentParser, args: Namespace) -> None:
     if args.format:
         # Join operation - requires download and output path
         save_path = args.output or Path(args.yaml).resolve().parent
-        result_path = join_onlists_and_save(
-            onlists,
-            args.format,
-            save_path,
-            base_path,
-            auth_profile=args.auth_profile,
-        )
-        print(result_path)
+        contents = [
+            _local_entries(region.onlist, base_path, region)
+            if region.onlist.urltype == "local"
+            else _remote_entries(region.onlist, args.auth_profile, region)
+            for region in regions
+        ]
+        core = _native.require("onlist", "save_onlist_rows")
+        core.save_onlist_rows(contents, args.format, save_path)
+        print(save_path)
     elif args.output:
         # Download operation - download remote files to output location
-        result_paths = download_onlists_to_path(
-            onlists,
-            args.output,
-            base_path,
-            auth_profile=args.auth_profile,
+        result_paths = _onlist_paths(
+            onlists, base_path, args.output, args.auth_profile, regions
         )
         for path_info in result_paths:
             print(f"{path_info['url']}")
@@ -153,8 +153,7 @@ def run_onlist(parser: ArgumentParser, args: Namespace) -> None:
             print(f"{url_info['url']}")
 
 
-def get_onlists(spec: Assay, modality: str, selector: str, id: str) -> List[Onlist]:
-    """Get onlists based on selector type."""
+def _onlist_regions(spec, modality, selector, id):
     core = _native.require("onlist", "onlist_paths")
     fields = {"modalities", "library_spec"}
     if selector != "region":
@@ -162,7 +161,12 @@ def get_onlists(spec: Assay, modality: str, selector: str, id: str) -> List[Onli
     paths = core.onlist_paths(
         spec.model_dump_json(include=fields), modality, selector, id
     )
-    onlists = [_native.resolve(spec, "onlist", path) for path in paths]
+    return [_native.resolve(spec, "region", path) for path in paths]
+
+
+def get_onlists(spec: Assay, modality: str, selector: str, id: str) -> List[Onlist]:
+    """Get onlists based on selector type."""
+    onlists = [r.onlist for r in _onlist_regions(spec, modality, selector, id)]
     # Read coordinates historically held copies; region lookups return references.
     if selector == "read":
         return [item.model_copy(deep=True) for item in onlists]
@@ -184,13 +188,19 @@ def download_onlists_to_path(
     return _onlist_paths(onlists, base_path, output_path, auth_profile)
 
 
-def _onlist_paths(onlists, base_path, output_path=None, auth_profile=None):
+def _onlist_paths(
+    onlists, base_path, output_path=None, auth_profile=None, regions=None
+):
     core = _native.require("onlist", "onlist_url")
     paths = []
-    for onlist in onlists:
+    for i, onlist in enumerate(onlists):
         url = core.onlist_url(onlist.model_dump_json(), base_path, output_path)
         if output_path is not None and onlist.urltype != "local":
-            content = read_remote_list(onlist, auth_profile=auth_profile)
+            content = (
+                _remote_entries(onlist, auth_profile, regions[i])
+                if regions is not None
+                else read_remote_list(onlist, auth_profile=auth_profile)
+            )
             write_onlist(content, Path(url))
         paths.append({"file_id": onlist.file_id, "url": url})
     return paths
@@ -205,7 +215,7 @@ def join_onlists_and_save(
 ) -> str:
     """Download onlists, join them, and save to output path."""
     core = _native.require("onlist", "save_onlist_rows")
-    # Keep auth, gzip handling, and I/O errors in the same readers as before.
+    # Bare Onlist objects do not carry region or column metadata.
     contents = [
         read_local_list(item, str(base_path))
         if item.urltype == "local"

@@ -24,6 +24,7 @@ serde_yaml = "0.9"
 thiserror = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 flate2 = "1"
+md5 = "0.8"
 toml = "0.8"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 resvg = "0.47.0"

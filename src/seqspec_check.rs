@@ -205,6 +205,7 @@ fn filter_errors(errors: Vec<ErrorObj>, filter_type: &str) -> Vec<ErrorObj> {
     let igvf_onlist_skip_filters = {
         let mut v = igvf_filters.clone();
         v.push(("check_onlist_files_exist", "onlist"));
+        v.push(("check_onlist_contents", "onlist"));
         v
     };
     let filters = match filter_type {
@@ -510,47 +511,29 @@ fn check_onlist_files_exist<E>(
     exists: &impl Fn(&str) -> Result<bool, E>,
     gzip_label: fn(&str) -> &str,
 ) -> Result<(Vec<ErrorObj>, usize), E> {
-    let onlists = spec
+    let regions = spec
         .library_spec
         .iter()
-        .flat_map(Region::get_onlist_regions)
-        .filter_map(|region| region.onlist);
-    for ol in onlists {
+        .flat_map(Region::get_onlist_regions);
+    for region in regions {
+        let Some(ol) = &region.onlist else { continue };
         match ol.urltype.as_str() {
             "local" => {
-                let locator = match utils::local_onlist_locator(&ol) {
-                    Ok(locator) => locator,
+                let path = match crate::onlist_io::local_path(ol, spec_base) {
+                    Ok(path) => path,
                     Err(err) => {
                         push_error(
                             &mut errors,
                             &mut idx,
                             "check_onlist_files_exist",
-                            err,
+                            err.to_string(),
                             "onlist",
                         );
                         continue;
                     }
                 };
-                let p = PathBuf::from(locator);
-                if spec_base.is_none() && !p.is_absolute() {
-                    push_error(
-                        &mut errors,
-                        &mut idx,
-                        "check_onlist_files_exist",
-                        format!(
-                            "cannot resolve local onlist '{}' without a local seqspec source",
-                            ol.filename
-                        ),
-                        "onlist",
-                    );
-                    continue;
-                }
-                let base = spec_base.unwrap_or_else(|| Path::new(""));
-                let compressed = locator.ends_with(".gz");
-                if !base.join(&p).exists()
-                    && (compressed || !base.join(format!("{locator}.gz")).exists())
-                {
-                    let name = if compressed {
+                if !path.exists() {
+                    let name = if ol.url.ends_with(".gz") {
                         gzip_label(&ol.filename)
                     } else {
                         &ol.filename
@@ -560,6 +543,14 @@ fn check_onlist_files_exist<E>(
                         &mut idx,
                         "check_onlist_files_exist",
                         format!("{name} does not exist"),
+                        "onlist",
+                    );
+                } else if let Err(err) = crate::onlist_io::load(&path, &region) {
+                    push_error(
+                        &mut errors,
+                        &mut idx,
+                        "check_onlist_contents",
+                        format!("{} ({}): {err:#}", region.region_id, path.display()),
                         "onlist",
                     );
                 }
@@ -1287,12 +1278,27 @@ mod tests {
     }
 
     #[test]
-    fn test_check_valid_spec() {
+    fn localized_dogma_fixture_reports_known_resource_differences() {
         let spec = dogma_spec();
         let spec_path = PathBuf::from("tests/fixtures/spec.yaml");
         let diagnostics = seqspec_check(&spec, None, &spec_path);
-        // DOGMAseq-DIG is well-formed; only file-existence errors or overlap warnings are expected
-        for e in &diagnostics {
+        // The local protein list has a different digest, and dogma_spec
+        // substitutes a reverse-complemented ATAC list for the remote one.
+        let (onlists, other): (Vec<_>, Vec<_>) = diagnostics
+            .iter()
+            .partition(|d| d.error_type == "check_onlist_contents");
+        assert_eq!(onlists.len(), 2, "{onlists:?}");
+        for id in ["protein_seq", "atac_cell_bc"] {
+            assert!(
+                onlists.iter().any(|d| {
+                    d.severity == "error"
+                        && d.error_message.starts_with(&format!("{id} ("))
+                        && d.error_message.contains("onlist MD5 mismatch")
+                }),
+                "{onlists:?}"
+            );
+        }
+        for e in other {
             assert!(
                 e.error_type == "check_onlist_files_exist"
                     || e.error_type == "check_read_files_exist"
@@ -1303,16 +1309,6 @@ mod tests {
                 e.error_message,
             );
         }
-        // No structural/validation error diagnostics
-        let structural_errors: Vec<_> = diagnostics
-            .iter()
-            .filter(|e| {
-                e.severity == "error"
-                    && e.error_type != "check_onlist_files_exist"
-                    && e.error_type != "check_read_files_exist"
-            })
-            .collect();
-        assert!(structural_errors.is_empty());
     }
 
     #[test]

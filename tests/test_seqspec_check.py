@@ -136,6 +136,29 @@ def test_seqspec_check_prefers_local_onlist_url():
     )
 
 
+def test_local_reference_changes_are_distinct_from_missing_files(tmp_path):
+    spec = load_spec("tests/fixtures/onlist_read_clip/spec.yaml")
+    region = spec.get_libspec("rna").get_region_by_id("barcode_a")[0]
+    path = tmp_path / "barcode_a.txt"
+    region.onlist.url = str(path)
+    path.write_bytes(b"AA\nAC\n")
+
+    def contents(skip=None):
+        return [
+            d for d in seqspec_check(spec, skip)
+            if d["error_type"] == "check_onlist_contents"
+        ]
+
+    assert contents() == []
+    path.write_bytes(b"AG\nAC\n")
+    assert "onlist MD5 mismatch" in contents()[0]["error_message"]
+    assert not contents("external")
+    assert not contents("igvf_onlist_skip")
+    region.onlist.md5 = ""
+    path.write_bytes(b"AA\nNN\n")
+    assert "invalid onlist sequence" in contents("igvf")[0]["error_message"]
+
+
 def test_seqspec_check_errors_when_local_onlist_url_is_empty():
     spec_path = Path("tests/fixtures/onlist_read_clip/spec.yaml")
     spec = load_spec(spec_path)

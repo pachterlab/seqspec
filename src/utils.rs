@@ -250,58 +250,20 @@ pub fn local_onlist_locator(onlist: &Onlist) -> Result<&str, String> {
     local_resource_url(&onlist.url, &onlist.filename, "onlist")
 }
 
-// A row may include feature labels after the onlist value.
-fn onlist_values(text: &str) -> Vec<String> {
-    text.split(['\n', '\r'])
-        .filter_map(|line| line.split_whitespace().next())
-        .map(str::to_owned)
-        .collect()
-}
-
-/// Read an onlist, allowing a .gz sibling when the original path is missing.
-pub fn read_local_list(path: &std::path::Path) -> Result<Vec<String>, String> {
-    let mut p = path.to_path_buf();
-    if !path.exists() && !path.as_os_str().as_encoded_bytes().ends_with(b".gz") {
-        let mut gz = path.as_os_str().to_owned();
-        gz.push(".gz");
-        if Path::new(&gz).is_file() {
-            p = gz.into();
-        }
-    }
-    if !p.exists() {
+/// Read the first field of each row when region metadata is unavailable.
+pub fn read_local_list(path: &Path) -> Result<Vec<String>, String> {
+    let path = crate::onlist_io::with_gzip_fallback(path);
+    if !path.exists() {
         return Err(format!("path not found: {}", path.display()));
     }
-    let text = if p.as_os_str().as_encoded_bytes().ends_with(b".gz") {
-        let file = std::fs::File::open(p).map_err(|e| e.to_string())?;
-        let mut text = String::new();
-        MultiGzDecoder::new(file)
-            .read_to_string(&mut text)
-            .map_err(|e| e.to_string())?;
-        text
-    } else {
-        std::fs::read_to_string(p).map_err(|e| e.to_string())?
-    };
-    Ok(onlist_values(&text))
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    crate::onlist_io::read_values(file, "").map_err(|e| e.to_string())
 }
 
-/// Fetch a remote text file (http/https/ftp) and return lines
 pub fn read_remote_list(url: &str, remote_access: &RemoteAccess) -> Result<Vec<String>, String> {
-    let text = remote_access
-        .with_reader(url, |mut reader| {
-            let mut data = Vec::new();
-            reader.read_to_end(&mut data)?;
-            let text = if url.ends_with(".gz") {
-                let mut dec = MultiGzDecoder::new(&data[..]);
-                let mut s = String::new();
-                dec.read_to_string(&mut s)?;
-                s
-            } else {
-                String::from_utf8(data)?
-            };
-            Ok(text)
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(onlist_values(&text))
+    remote_access
+        .with_reader(url, |reader| crate::onlist_io::read_values(reader, ""))
+        .map_err(|e| e.to_string())
 }
 
 /// Map a read_id to the ordered list of regions on that read's strand.
@@ -873,7 +835,10 @@ mod tests {
     #[test]
     fn test_onlist_values_skip_blank_lines_and_feature_labels() {
         let rows = "  AAA\tfeature-1\r\n   \nCCC label\rGGG\n";
-        assert_eq!(onlist_values(rows), ["AAA", "CCC", "GGG"]);
+        assert_eq!(
+            crate::onlist_io::read_values(rows.as_bytes(), "").unwrap(),
+            ["AAA", "CCC", "GGG"]
+        );
         let path = Path::new("tests/fixtures/protein_feature_barcodes.txt");
         assert_eq!(read_local_list(path).unwrap()[0], "AACCCACCGTTGTTA");
     }

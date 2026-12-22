@@ -6,8 +6,8 @@ import pytest
 from seqspec.seqspec_onlist import (
     Onlist,
     download_onlists_to_path,
-    get_onlists,
     get_onlist_urls,
+    get_onlists,
     join_onlist_contents,
     join_onlists_and_save,
 )
@@ -173,6 +173,16 @@ def test_region_type_onlist_errors_when_matches_span_multiple_reads():
 
     with pytest.raises(ValueError, match="matches regions in multiple reads"):
         get_onlists(spec, "rna", "region-type", "barcode")
+
+
+def test_explicit_region_still_resolves_each_list_when_type_is_ambiguous(tmp_path):
+    base = Path("tests/fixtures/onlist_ambiguous_region_type")
+    spec = load_spec(base / "spec.yaml")
+    for region, expected in [("barcode_r1", "AA"), ("barcode_r2", "TT")]:
+        lists = get_onlists(spec, "rna", "region", region)
+        output = tmp_path / region
+        join_onlists_and_save(lists, "multi", output, base)
+        assert output.read_text().splitlines() == [expected]
 
 
 def test_get_onlist_urls_prefers_local_url(tmp_path):

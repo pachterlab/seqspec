@@ -94,7 +94,7 @@ fn check_json(
         // Python has always interleaved file checks with the initial ID checks.
         diagnostics.sort_by_key(|d| match d.error_type.as_str() {
             "check_region_types" | "check_unique_modalities" | "check_region_ids_modalities" => 0,
-            "check_onlist_files_exist" => 1,
+            "check_onlist_files_exist" | "check_onlist_contents" => 1,
             "check_unique_read_ids" => 2,
             "check_read_files_exist" => 3,
             _ => 4,
@@ -202,6 +202,19 @@ fn onlist_url(onlist: &str, base_path: PathBuf, output_path: Option<PathBuf>) ->
     let ol = Onlist::from_json(onlist).map_err(json_error)?;
     seqspec_onlist::onlist_url(&ol, &base_path, output_path.as_deref())
         .map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (data, md5, region=None))]
+fn onlist_entries(data: &[u8], md5: &str, region: Option<&str>) -> PyResult<Vec<String>> {
+    let result = match region {
+        Some(json) => {
+            let region = Region::from_json(json).map_err(json_error)?;
+            crate::onlist_io::read(data, &region).map(|list| list.entries)
+        }
+        None => crate::onlist_io::read_values(data, md5),
+    };
+    result.map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
 // The Python generators also accept arbitrary iterables. Product pools its
@@ -799,6 +812,7 @@ fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(format_files, module)?)?;
     module.add_function(wrap_pyfunction!(onlist_paths, module)?)?;
     module.add_function(wrap_pyfunction!(onlist_url, module)?)?;
+    module.add_function(wrap_pyfunction!(onlist_entries, module)?)?;
     module.add_function(wrap_pyfunction!(onlist_rows, module)?)?;
     module.add_function(wrap_pyfunction!(save_onlist_rows, module)?)?;
     module.add_function(wrap_pyfunction!(index_json, module)?)?;

@@ -51,7 +51,7 @@ library_spec:
           filesize: 0
           url: barcode_a.txt
           urltype: local
-          md5: "11111111111111111111111111111111"
+          md5: "e1c73cf443f93fc3c02ecbe1d6d5836b"
         regions: []
       - region_id: barcode_b
         region_type: barcode
@@ -67,7 +67,7 @@ library_spec:
           filesize: 0
           url: barcode_b.txt
           urltype: local
-          md5: "22222222222222222222222222222222"
+          md5: "b4cab9cea3f7af508722ba63dad6e0d9"
         regions: []
       - region_id: primer
         region_type: truseq_read2

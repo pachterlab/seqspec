@@ -18,6 +18,7 @@ from opentelemetry.sdk.trace.export import (
 from opentelemetry.trace import StatusCode
 from pydantic import ValidationError
 
+from seqspec import _native
 from seqspec.Assay import (
     Assay,
     AssayInput,
@@ -548,56 +549,41 @@ def local_onlist_locator(onlist: Onlist) -> str:
     return local_resource_url(onlist.url, onlist.filename, "onlist")
 
 
-def read_local_list(onlist: Onlist, base_path: str = "") -> List[str]:
+def _list_entries(onlist: Onlist, data: bytes, region: Region | None) -> List[str]:
+    core = _native.require("onlist", "onlist_entries")
+    return core.onlist_entries(
+        data, onlist.md5, region.model_dump_json() if region is not None else None
+    )
+
+
+def _local_entries(onlist: Onlist, base_path: str | Path, region: Region | None):
     filename = os.path.join(base_path, local_onlist_locator(onlist))
     if not filename.endswith(".gz") and not os.path.exists(filename):
         if os.path.isfile(filename + ".gz"):
             filename += ".gz"
-    opener = gzip.open if filename.endswith(".gz") else open
-    with opener(filename, "rt") as stream:
-        return list(yield_onlist_contents(stream))
+    return _list_entries(onlist, Path(filename).read_bytes(), region)
+
+
+def read_local_list(onlist: Onlist, base_path: str = "") -> List[str]:
+    return _local_entries(onlist, base_path, None)
+
+
+def _remote_entries(onlist: Onlist, auth_profile: str | None, region: Region | None):
+    filename = onlist.url or onlist.filename
+    auth = get_remote_auth_token(filename, auth_profile)
+    response = requests.get(filename, stream=True, auth=auth)
+    try:
+        response.raise_for_status()
+        return _list_entries(onlist, response.content, region)
+    finally:
+        response.close()
 
 
 def read_remote_list(
     onlist: Onlist, base_path: str = "", auth_profile: Optional[str] = None
 ) -> List[str]:
-    """Given an onlist object read the local or remote data"""
-    filename = str(onlist.filename)
-    if onlist.url:
-        filename = str(onlist.url)
-
-    stream = None
-    try:
-        # open stream
-        auth = get_remote_auth_token(filename, auth_profile)
-        response = requests.get(filename, stream=True, auth=auth)
-        response.raise_for_status()
-        # Read into an in-memory bytes buffer to satisfy type expectations
-        content_buffer = io.BytesIO(response.content)
-
-        # do we need to decompress?
-        if filename.endswith(".gz"):
-            # Read decompressed bytes into a new BytesIO to present IO[bytes]
-            with gzip.GzipFile(fileobj=content_buffer) as gz:
-                decompressed = gz.read()
-            binary_stream = io.BytesIO(decompressed)
-        else:
-            binary_stream = content_buffer
-
-        # convert to text stream
-        stream = io.TextIOWrapper(binary_stream)
-
-        results = []
-        for i in yield_onlist_contents(stream):
-            # add the new line when writing to file
-            results.append(i)
-    finally:
-        if stream is None:
-            print("Warning: unable to open barcode file {}".format(filename))
-        else:
-            stream.close()
-
-    return results
+    """Read a remote list using the caller's authentication profile."""
+    return _remote_entries(onlist, auth_profile, None)
 
 
 def get_remote_auth_token(

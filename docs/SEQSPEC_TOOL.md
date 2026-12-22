@@ -135,7 +135,7 @@ A list of checks performed:
 1. Check that the spec validates against the JSON Schema.
 2. Check that modalities are unique.
 3. Check that `region_id`s of the first level of the `library_spec` correspond to modalities (one per modality).
-4. Check that onlist files exist (either as local paths or reachable URLs).
+4. Check local onlist contents and remote URL reachability. For local files, check the declared MD5, sequence alphabet and lengths. Use `--skip external` to validate the design without opening resources.
 5. Check that the `read_id`s in the `sequence_spec` are unique.
 6. Check that read files exist (either as local paths or reachable URLs).
 7. Check that read `(primer_id, strand)` pairs are unique across all reads.
@@ -624,6 +624,17 @@ $ seqspec modify -m atac -o mod_spec.yaml -i atac_R1 --files "R1_1.fastq.gz,fast
 ```
 
 ## `seqspec onlist`: Get onlist file(s) for elements in seqspec file
+
+SeqSpec, SeqCheck and SeqGen use the same reader for onlist sequences. Use
+one sequence per line or a CSV or TSV table with one unambiguous sequence
+column for the region. Entries must contain only A/C/G/T (case insensitive)
+and fit the region's length range. If two i5 columns describe different
+workflows, provide the intended one separately.
+
+Plain text and gzip are supported. Use the MD5 of the uncompressed file
+before any case or line-ending changes. For compatibility, the reader also
+accepts the MD5 of the stored gzip file. An empty digest skips only the
+checksum check. Printing URLs does not download or validate the sequences.
 
 ```bash
 seqspec onlist [-h] [-o OUT] [-s SELECTOR] [-f {product,multi}] [--auth-profile PROFILE] -m MODALITY [-i ID] yaml

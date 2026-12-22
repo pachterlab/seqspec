@@ -168,7 +168,8 @@ IGVF_FILTERS = [
     {"error_type": "check_schema", "error_object": "'md5'"},
 ]
 IGVF_ONLIST_SKIP_FILTERS = IGVF_FILTERS + [
-    {"error_type": "check_onlist_files_exist", "error_object": "onlist"}
+    {"error_type": "check_onlist_files_exist", "error_object": "onlist"},
+    {"error_type": "check_onlist_contents", "error_object": "onlist"},
 ]
 STRUCTURAL_CHECK_TYPES = [
     "check_region_types",

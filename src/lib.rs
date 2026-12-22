@@ -4,6 +4,7 @@ pub mod models;
 
 pub use models::{assay, coordinate, file, onlist, read, region};
 pub mod auth;
+pub mod onlist_io;
 pub mod seqspec_auth;
 pub mod seqspec_check;
 pub mod seqspec_file;

@@ -498,6 +498,7 @@ def test_onlist_join_generators_preserve_order_padding_and_laziness():
 def test_onlist_save_and_errors(tmp_path):
     spec = load_spec("tests/fixtures/onlist_read_clip/spec.yaml")
     a, b = get_onlists(spec, "rna", "region-type", "barcode")
+    a.md5 = b.md5 = ""  # Substitute resources for first-field and gzip checks.
     (tmp_path / (a.url + ".gz")).write_bytes(
         gzip.compress(b"AAA label\n\n") + gzip.compress(b"CCC\tsecond\n")
     )
@@ -517,6 +518,17 @@ def test_onlist_save_and_errors(tmp_path):
     (tmp_path / b.url).write_text("TTT\n")
     assert join_onlists_and_save([a, b], "multi", out, tmp_path) == str(out)
     assert out.read_bytes() == b"AAA TTT\nCCC -\n"
+
+
+def test_onlist_checksum_precedes_join_and_does_not_overwrite_output(tmp_path):
+    spec = load_spec("tests/fixtures/onlist_read_clip/spec.yaml")
+    a = get_onlists(spec, "rna", "region", "barcode_a")[0]
+    (tmp_path / a.url).write_bytes(b"AG\nAC\n")
+    out = tmp_path / "product.txt"
+    out.write_text("unchanged")
+    with pytest.raises(ValueError, match="onlist MD5 mismatch"):
+        join_onlists_and_save([a], "product", out, tmp_path)
+    assert out.read_text() == "unchanged"
 
 
 def test_file_preserves_groups_and_original_references():

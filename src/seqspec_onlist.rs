@@ -1,6 +1,8 @@
 use crate::auth::RemoteAccess;
 use crate::models::assay::Assay;
 use crate::models::onlist::Onlist;
+use crate::onlist_io;
+use crate::region::Region;
 use crate::seqspec_find::{find_locations, FindLocations};
 use crate::utils;
 use clap::Args;
@@ -114,15 +116,18 @@ impl std::fmt::Display for OnlistError {
     }
 }
 
-fn get_onlists(
-    spec: &Assay,
+fn get_onlists<'a>(
+    spec: &'a Assay,
     modality: &str,
     selector: &str,
     id: Option<&str>,
-) -> Result<Vec<Onlist>, OnlistError> {
+) -> Result<Vec<(&'a Region, &'a Onlist)>, OnlistError> {
     Ok(onlist_paths(spec, modality, selector, id)?
         .into_iter()
-        .filter_map(|path| spec.region_at(&path).get_onlist())
+        .filter_map(|path| {
+            let region = spec.region_at(&path);
+            region.onlist.as_ref().map(|list| (region, list))
+        })
         .collect())
 }
 
@@ -244,28 +249,34 @@ pub(crate) fn onlist_url(
     ))
 }
 
-fn read_remote(ol: &Onlist, remote_access: &RemoteAccess) -> Result<Vec<String>, String> {
+fn read_remote(
+    region: &Region,
+    ol: &Onlist,
+    remote_access: &RemoteAccess,
+) -> Result<Vec<String>, String> {
     let url = if ol.url.is_empty() {
         &ol.filename
     } else {
         &ol.url
     };
-    utils::read_remote_list(url, remote_access)
+    remote_access
+        .with_reader(url, |reader| onlist_io::read(reader, region))
+        .map(|loaded| loaded.entries)
         .map_err(|err| format!("Could not read onlist '{}': {err}", ol.filename))
 }
 
 fn download_onlists_to_path(
-    onlists: &[Onlist],
+    onlists: &[(&Region, &Onlist)],
     output_path: Option<&Path>,
     base_path: &Path,
     remote_access: &RemoteAccess,
 ) -> Result<Vec<String>, String> {
     onlists
         .iter()
-        .map(|ol| {
+        .map(|(region, ol)| {
             let url = onlist_url(ol, base_path, output_path)?;
             if output_path.is_some() && ol.urltype != "local" {
-                let content = read_remote(ol, remote_access)?;
+                let content = read_remote(region, ol, remote_access)?;
                 write_onlist(content, Path::new(&url))?;
             }
             Ok(url)
@@ -274,19 +285,21 @@ fn download_onlists_to_path(
 }
 
 fn join_onlists_and_save(
-    onlists: &[Onlist],
+    onlists: &[(&Region, &Onlist)],
     format_type: &str,
     output_path: &Path,
     base_path: &Path,
     remote_access: &RemoteAccess,
 ) -> Result<PathBuf, String> {
     let mut contents = Vec::with_capacity(onlists.len());
-    for ol in onlists {
+    for (region, ol) in onlists {
         let content = if ol.urltype == "local" {
-            let locator = utils::local_onlist_locator(ol)?;
-            utils::read_local_list(&base_path.join(locator))?
+            let path = onlist_io::local_path(ol, Some(base_path)).map_err(|e| e.to_string())?;
+            onlist_io::load(&path, region)
+                .map_err(|e| format!("{}: {e:#}", path.display()))?
+                .entries
         } else {
-            read_remote(ol, remote_access)?
+            read_remote(region, ol, remote_access)?
         };
         contents.push(content);
     }
@@ -498,7 +511,7 @@ mod tests {
         let spec = crate::utils::load_spec(&std::path::PathBuf::from("tests/fixtures/spec.yaml"));
         let onlists = get_onlists(&spec, "rna", "region", Some("rna_cell_bc")).unwrap();
         assert_eq!(onlists.len(), 1);
-        assert_eq!(onlists[0].filename, "RNA-737K-arc-v1.txt");
+        assert_eq!(onlists[0].1.filename, "RNA-737K-arc-v1.txt");
     }
 
     #[test]
@@ -509,7 +522,7 @@ mod tests {
         // rna_R1 maps to regions including rna_cell_bc which has an onlist
         let onlists = get_onlists(&spec, "rna", "read", Some(&rna_reads[0].read_id)).unwrap();
         assert_eq!(onlists.len(), 1);
-        assert_eq!(onlists[0].filename, "RNA-737K-arc-v1.txt");
+        assert_eq!(onlists[0].1.filename, "RNA-737K-arc-v1.txt");
     }
 
     #[test]
@@ -520,7 +533,7 @@ mod tests {
         let onlists = get_onlists(&spec, "rna", "read", Some("rna_read")).unwrap();
         let file_ids = onlists
             .iter()
-            .map(|onlist| onlist.file_id.as_str())
+            .map(|(_, onlist)| onlist.file_id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(file_ids, vec!["barcode_a.txt"]);
     }
@@ -540,7 +553,7 @@ mod tests {
         let onlists = get_onlists(&spec, "rna", "region-type", Some("barcode")).unwrap();
         let file_ids = onlists
             .iter()
-            .map(|onlist| onlist.file_id.as_str())
+            .map(|(_, onlist)| onlist.file_id.as_str())
             .collect::<Vec<_>>();
         assert_eq!(file_ids, vec!["barcode_b.txt", "barcode_a.txt"]);
     }
@@ -582,7 +595,7 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("whitelist.txt"), "AAAA\nCCCC\n").unwrap();
 
-        let onlists = vec![Onlist::new(
+        let ol = Onlist::new(
             "ol1".into(),
             "display.txt".into(),
             "txt".into(),
@@ -590,7 +603,19 @@ mod tests {
             "nested/whitelist.txt".into(),
             "local".into(),
             String::new(),
-        )];
+        );
+        let region = Region::new(
+            "barcode".into(),
+            "barcode".into(),
+            "barcode".into(),
+            "onlist".into(),
+            "NNNN".into(),
+            4,
+            4,
+            Some(ol),
+            vec![],
+        );
+        let onlists = [(&region, region.onlist.as_ref().unwrap())];
         let output = root.join("joined.txt");
         let remote_access = RemoteAccess::anonymous();
 

@@ -148,6 +148,7 @@ def test_metadata_retains_unpaired_files_but_pairing_requires_equal_counts(temp_
 def test_gzip_onlist_fallback_matches_check(temp_spec, tmp_path):
     ol = temp_spec.get_libspec("rna").get_onlist_regions()[0].onlist
     ol.url = "barcode.txt"
+    ol.md5 = ""  # This synthetic list does not use the original file's checksum.
     with gzip.open(tmp_path / "barcode.txt.gz", "wt") as stream:
         stream.write("ACGT\n\n  \nTGCA\n")
     assert read_local_list(ol, str(tmp_path)) == ["ACGT", "TGCA"]
