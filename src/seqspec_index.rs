@@ -12,7 +12,7 @@ use crate::models::region_type::{is_ontology_term, RegionTypeValue};
 use crate::seqspec_file::list_files_by_file_id;
 use crate::seqspec_find::find_by_region_id;
 use clap::Args;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 #[derive(Debug, Args)]
 pub struct IndexArgs {
@@ -68,7 +68,7 @@ pub struct IndexArgs {
 
     #[clap(
         long,
-        help = "Disable overlap (default: False)",
+        help = "Drop duplicate source slices; refuse partial or uncertain overlaps",
         default_value = "false"
     )]
     no_overlap: bool,
@@ -367,19 +367,8 @@ fn get_coordinate_by_read_id(
 }
 // Return one flag per cut so Python can keep the original coordinate objects.
 pub(crate) fn non_overlapping(indices: &[Coordinate]) -> Result<Vec<Vec<bool>>, String> {
-    if indices.iter().all(|c| c.offset == 0) {
-        let mut seen = HashSet::new();
-        return Ok(indices
-            .iter()
-            .map(|c| {
-                c.rcv
-                    .iter()
-                    .map(|r| seen.insert(&r.region.region_id))
-                    .collect()
-            })
-            .collect());
-    }
-    let mut seen = std::collections::HashMap::<&str, Vec<Option<(i64, i64)>>>::new();
+    // Even without an offset, mates can cover opposite ends of one region.
+    let mut seen = HashMap::<&str, Vec<Option<(i64, i64)>>>::new();
     let mut masks = Vec::new();
     for coord in indices {
         let mut mask = Vec::new();
@@ -1172,6 +1161,28 @@ mod tests {
         // Non-overlapping DOGMA RNA reads should be unchanged.
         let filt_count: usize = filtered.iter().map(|i| i.rcv.len()).sum();
         assert_eq!(filt_count, orig_count);
+    }
+
+    #[test]
+    fn zero_offset_mates_compare_bases_not_region_ids() {
+        let spec = load_spec(&PathBuf::from(
+            "tests/fixtures/check_overlap_warning/spec.yaml",
+        ));
+        let mut indices = get_index_by_reads(&spec, "rna").unwrap();
+        // Keep the barcode in both reads. R1 starts at its left edge, R2 at its right.
+        for coord in &mut indices {
+            coord.rcv.retain(|cut| cut.region.region_id == "barcode");
+            let cut = &mut coord.rcv[0];
+            cut.stop = cut.start + 1;
+        }
+        let keep_both = vec![vec![true], vec![true]];
+        assert_eq!(non_overlapping(&indices).unwrap(), keep_both);
+        indices[0].rcv[0].stop = 3;
+        assert_eq!(non_overlapping(&indices).unwrap(), keep_both);
+        indices[1].rcv[0].stop += 1;
+        assert!(non_overlapping(&indices).unwrap_err().contains("partial"));
+        indices[1].rcv[0].region.min_len = 2;
+        assert!(non_overlapping(&indices).unwrap_err().contains("uncertain"));
     }
 
     #[test]

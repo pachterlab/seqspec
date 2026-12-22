@@ -1150,15 +1150,13 @@ fn check_overlapping_read_regions(
                     else {
                         continue;
                     };
-                    if left.offset != 0 || right.offset != 0 {
-                        match (
-                            region.source_interval(&left.strand),
-                            other.source_interval(&right.strand),
-                        ) {
-                            (Some((a, b)), Some((c, d))) if b <= c || d <= a => continue,
-                            (Some(_), Some(_)) => (),
-                            _ => possible = true,
-                        }
+                    match (
+                        region.source_interval(&left.strand),
+                        other.source_interval(&right.strand),
+                    ) {
+                        (Some((a, b)), Some((c, d))) if b <= c || d <= a => continue,
+                        (Some(_), Some(_)) => (),
+                        _ => possible = true,
                     }
                     if !shared_region_ids.contains(id) {
                         shared_region_ids.push(id.clone());

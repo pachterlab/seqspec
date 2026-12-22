@@ -128,7 +128,7 @@ seqspec_check(spec, filter_type=None, auth_profile=None, strict_ontology=False)
 - `error`: the spec is invalid and should be fixed.
 - `warning`: the annotation or read geometry needs review. Warnings alone do not cause a failing exit status.
 
-Warnings do not mean the spec is malformed. They flag cases that are easy to miss, such as two reads in the same modality covering the same declared regions. In those cases, downstream tools may need explicit overlap handling such as `seqspec index --no-overlap`.
+Warnings do not mean the spec is malformed. They flag cases that are easy to miss, such as two reads in the same modality covering the same bases of a region. In those cases, downstream tools may need explicit overlap handling such as `seqspec index --no-overlap`.
 
 A list of checks performed:
 
@@ -156,7 +156,7 @@ A list of checks performed:
 16. Check that for every region with subregions, the region `min_len`/`max_len` equals the sum of the subregions' `min_len`/`max_len`.
 17. Check that for every region with subregions, the region `sequence` equals the left-to-right concatenation of the subregions' `sequence`s.
 18. Check that each read's `max_len` does not exceed the sequence-able range of library elements after (pos strand) or before (neg strand) the primer.
-19. Warn when two reads in the same modality cover the same declared regions. This often needs explicit overlap handling with `seqspec index --no-overlap`.
+19. Warn when two reads in the same modality cover or may cover the same bases of a region. Disjoint slices of one region do not overlap.
 
 Below are a list of example errors one may encounter when checking a spec:
 
@@ -421,7 +421,7 @@ run_index(spec_fn: str, modality: str, ids: List[str], idtype: str, fmt: str, re
 - `-i IDs` is the ID of the object you are indexing.
 - `yaml` corresponds to the `seqspec` file.
 - `--subregion-type` filters to a specific region_type in some formats (e.g., seqkit)
-- `--no-overlap` removes overlapping regions across coordinates (stable, by first occurrence)
+- `--no-overlap` keeps the first copy of identical source slices, keeps disjoint slices and refuses partial or uncertain overlaps.
 
 ### Examples
 

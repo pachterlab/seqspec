@@ -273,6 +273,35 @@ fn splitcode_uses_first_seen_order_in_each_orientation() {
 }
 
 #[test]
+fn no_overlap_keeps_disjoint_zero_offset_mates_without_fastqs() {
+    let mut spec =
+        seqspec::utils::load_spec(Path::new("tests/fixtures/check_overlap_warning/spec.yaml"));
+    // R1 covers the barcode and the first UMI base. R2 covers the last two.
+    for (read, len) in spec.sequence_spec.iter_mut().zip([5, 2]) {
+        read.min_len = len;
+        read.max_len = len;
+        read.files.clear();
+    }
+    let path = unique_temp_dir("disjoint-mates").join("spec.yaml");
+    fs::write(&path, spec.to_bytes().unwrap()).unwrap();
+    let source = path.to_str().unwrap();
+    let check = run_cli(&["check", "--skip", "external", source]);
+    assert!(!String::from_utf8_lossy(&check.stdout).contains("both cover"));
+    let index = run_cli(&[
+        "index",
+        "-s",
+        "read",
+        "-m",
+        "rna",
+        "-t",
+        "kb",
+        "--no-overlap",
+        source,
+    ]);
+    assert_eq!(index.stdout, b"0,0,4:0,4,5,1,0,2:\n");
+}
+
+#[test]
 fn file_uses_read_order_and_does_not_truncate_uneven_lanes() {
     let dir = unique_temp_dir("file-order");
     let path = dir.join("spec.yaml");

@@ -234,9 +234,15 @@ def test_insert_modify_and_version_guard(example):
     assert example.model_dump() == before
 
 
-def test_disjoint_and_partially_overlapping_slices(sample_assay):
+@pytest.mark.parametrize("offset", [0, 1])
+def test_disjoint_and_partially_overlapping_slices(sample_assay, offset):
     spec = make_assay(
-        sample_assay, [("p", "AG"), ("r", "ACGTTGCA"), ("q", "CG")], "p", "pos", 3, 1
+        sample_assay,
+        [("p", "AG"), ("r", "ACGTTGCA"), ("q", "CG")],
+        "p",
+        "pos",
+        3,
+        offset,
     )
     mate = spec.sequence_spec[0].model_copy(
         update={"read_id": "R2", "strand": "neg", "primer_id": "q"}
@@ -252,11 +258,11 @@ def test_disjoint_and_partially_overlapping_slices(sample_assay):
     def filtered():
         return filter_index_no_overlap(seqspec_index(spec, "rna", [], "read"))
 
-    assert not shared()  # [1,4) and [4,7)
+    assert not shared()  # [0,3) and [5,8), or [1,4) and [4,7)
     assert [len(c.rcv) for c in filtered()] == [1, 1]
-    mate.offset = 2
+    mate.offset = 3 - offset
     assert shared()
     with pytest.raises(ValueError, match="partial"):
         filtered()
-    mate.offset = 4
+    mate.offset = 5 - offset
     assert [len(c.rcv) for c in filtered()] == [1, 0]

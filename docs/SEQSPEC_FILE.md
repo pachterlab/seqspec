@@ -111,8 +111,8 @@ See [read offsets](SPECIFICATION.md#read-offsets) for the 0.6.0 format. The
 offset can fall inside a region. For a nonzero offset, the index refuses
 uncertain slices when a region length varies. Resolve the lengths first.
 `--no-overlap` keeps disjoint slices and removes identical slices. It refuses
-partial overlaps rather than discarding unique bases. With all offsets zero,
-the original region-ID rule still applies.
+partial or uncertain overlaps rather than discarding unique bases. This also
+applies when both reads have zero offset and start at opposite ends of a region.
 
 # Mapping Files to Reads
 

@@ -157,7 +157,7 @@ seqspec index -m rna -s file -i rna_R1.fastq.gz,rna_R2.fastq.gz spec.yaml # Inde
 
     subparser.add_argument(
         "--no-overlap",
-        help="Disable overlap (default: False)",
+        help="Drop duplicate source slices; refuse partial or uncertain overlaps",
         action="store_true",
         dest="overlap",
         default=False,
@@ -273,7 +273,7 @@ def run_index(parser: ArgumentParser, args: Namespace) -> None:
 
 
 def filter_index_no_overlap(indices: List[Coordinate]) -> List[Coordinate]:
-    """Drop duplicate slices in place, retaining ID-based behavior for legacy reads."""
+    """Drop duplicate source slices in place, keeping disjoint slices of a region."""
     masks = _core().index_overlap_masks(_COORDINATES.dump_json(indices))
     for coord, mask in zip(indices, masks):
         coord.rcv = [cut for cut, keep in zip(coord.rcv, mask) if keep]
